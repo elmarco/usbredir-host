@@ -308,6 +308,10 @@ impl UsbredirHost {
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
+        if self.disconnected {
+            return Ok(());
+        }
+
         let id = req.id;
         match req.kind {
             RequestKind::Reset => {
@@ -329,12 +333,25 @@ impl UsbredirHost {
                     .await?;
             }
             RequestKind::GetAltSetting { interface } => {
-                let alt = self.alt_settings[interface as usize];
-                Self::send(
-                    tx,
-                    Packet::alt_setting_status(id, Status::Success, interface, alt),
-                )
-                .await?;
+                if interface >= 32
+                    || !self
+                        .interfaces
+                        .iter()
+                        .any(|i| i.interface_number() == interface)
+                {
+                    Self::send(
+                        tx,
+                        Packet::alt_setting_status(id, Status::Inval, interface, 0),
+                    )
+                    .await?;
+                } else {
+                    let alt = self.alt_settings[interface as usize];
+                    Self::send(
+                        tx,
+                        Packet::alt_setting_status(id, Status::Success, interface, alt),
+                    )
+                    .await?;
+                }
             }
             RequestKind::StartIsoStream { endpoint, .. } => {
                 // ISO not supported by nusb
@@ -414,6 +431,10 @@ impl UsbredirHost {
 
     async fn handle_reset(&mut self) {
         // Reset is fire-and-forget in the usbredir protocol — no response is sent.
+        if self.disconnected || self.reset {
+            return;
+        }
+
         // Cancel pending streams and reset the device.
         self.cancel_all_streams().await;
 
@@ -438,36 +459,36 @@ impl UsbredirHost {
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
-        // Cancel all streams
-        self.cancel_all_streams().await;
+        self.reset = false;
 
-        // Release interfaces before changing configuration
+        // Same config — no-op, just return success
+        if configuration == self.active_config {
+            return Self::send(
+                tx,
+                Packet::configuration_status(id, Status::Success, self.active_config),
+            )
+            .await;
+        }
+
+        // Cancel all streams and release interfaces before changing configuration
+        self.cancel_all_streams().await;
         self.interfaces.clear();
 
-        let status = if configuration == self.active_config {
-            // Same config — just re-claim interfaces
-            self.alt_settings = [0; 32];
-            if let Err(e) = self.claim_interfaces().await {
-                #[cfg(feature = "tracing")]
-                tracing::warn!("failed to re-claim interfaces: {e}");
-                let _ = e;
+        let status = match self.device.set_configuration(configuration).wait() {
+            Ok(()) => {
+                self.active_config = configuration;
+                Status::Success
             }
-            Status::Success
-        } else {
-            match self.device.set_configuration(configuration).wait() {
-                Ok(()) => {
-                    self.active_config = configuration;
-                    self.alt_settings = [0; 32];
-                    if let Err(e) = self.claim_interfaces().await {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("failed to re-claim interfaces: {e}");
-                        let _ = e;
-                    }
-                    Status::Success
-                }
-                Err(_) => Status::IoError,
-            }
+            Err(_) => Status::IoError,
         };
+
+        // Always re-claim interfaces (old config is already released)
+        self.alt_settings = [0; 32];
+        if let Err(e) = self.claim_interfaces().await {
+            #[cfg(feature = "tracing")]
+            tracing::warn!("failed to re-claim interfaces: {e}");
+            let _ = e;
+        }
 
         // Send updated info
         if status == Status::Success {
@@ -505,6 +526,8 @@ impl UsbredirHost {
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
+        self.reset = false;
+
         // Cancel streams on endpoints belonging to this interface
         self.cancel_interface_streams(interface).await;
 
@@ -513,18 +536,14 @@ impl UsbredirHost {
             .iter()
             .find(|i| i.interface_number() == interface)
         {
-            if self.alt_settings[interface as usize] == alt {
-                // Already at the requested alt setting
-                Status::Success
-            } else {
-                match iface.set_alt_setting(alt).wait() {
-                    Ok(()) => {
-                        self.alt_settings[interface as usize] = alt;
-                        self.update_endpoints();
-                        Status::Success
-                    }
-                    Err(_) => Status::IoError,
+            // Always call set_alt_setting (even if same) to reset data toggles
+            match iface.set_alt_setting(alt).wait() {
+                Ok(()) => {
+                    self.alt_settings[interface as usize] = alt;
+                    self.update_endpoints();
+                    Status::Success
                 }
+                Err(_) => Status::IoError,
             }
         } else {
             Status::IoError
@@ -545,6 +564,10 @@ impl UsbredirHost {
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
+        if self.disconnected {
+            return Ok(());
+        }
+
         match &data.kind {
             DataKind::Control { .. } => {
                 self.handle_control_packet(data, tx).await?;
@@ -598,6 +621,32 @@ impl UsbredirHost {
             2 => Recipient::Endpoint,
             _ => Recipient::Other,
         };
+
+        // Intercept CLEAR_FEATURE(ENDPOINT_HALT) and use clear_halt
+        // USB spec: recipient=Endpoint, request=CLEAR_FEATURE(0x01), value=ENDPOINT_HALT(0x00)
+        if recipient == Recipient::Endpoint
+            && request == 0x01
+            && value == 0
+            && !ep.is_input()
+        {
+            let ep_addr = (index & 0xff) as u8;
+            let status = self.clear_halt(ep_addr);
+            return Self::send(
+                tx,
+                Packet::control_packet(
+                    id,
+                    ep,
+                    request,
+                    requesttype,
+                    status,
+                    value,
+                    index,
+                    0,
+                    Bytes::new(),
+                ),
+            )
+            .await;
+        }
 
         // Find the interface to use for the control transfer
         let iface = self.find_interface_for_control(requesttype, index);
@@ -672,6 +721,62 @@ impl UsbredirHost {
         }
 
         Ok(())
+    }
+
+    fn clear_halt(&self, ep_addr: u8) -> Status {
+        let idx = ep2i(ep_addr);
+        let iface_num = self.endpoints[idx].interface;
+        let iface = match self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            Some(i) => i,
+            None => return Status::IoError,
+        };
+
+        let is_in = ep_addr & 0x80 != 0;
+        let ep_type = self.endpoints[idx].ep_type;
+
+        let result = match (ep_type, is_in) {
+            (TransferType::Bulk, true) => iface
+                .endpoint::<Bulk, In>(ep_addr)
+                .and_then(|mut e| e.clear_halt().wait()),
+            (TransferType::Bulk, false) => iface
+                .endpoint::<Bulk, Out>(ep_addr)
+                .and_then(|mut e| e.clear_halt().wait()),
+            (TransferType::Interrupt, true) => iface
+                .endpoint::<Interrupt, In>(ep_addr)
+                .and_then(|mut e| e.clear_halt().wait()),
+            (TransferType::Interrupt, false) => iface
+                .endpoint::<Interrupt, Out>(ep_addr)
+                .and_then(|mut e| e.clear_halt().wait()),
+            _ => return Status::IoError,
+        };
+
+        match result {
+            Ok(()) => Status::Success,
+            Err(_) => Status::IoError,
+        }
+    }
+
+    fn build_interface_classes(&self) -> Vec<(u8, u8, u8)> {
+        let config = match self.device.active_configuration() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        config
+            .interfaces()
+            .map(|iface_group| {
+                let iface_num = iface_group.interface_number();
+                let alt = self.alt_settings[iface_num as usize];
+                let desc = iface_group
+                    .alt_settings()
+                    .find(|d| d.alternate_setting() == alt)
+                    .unwrap_or_else(|| iface_group.first_alt_setting());
+                (desc.class(), desc.subclass(), desc.protocol())
+            })
+            .collect()
     }
 
     fn find_interface_for_control(&self, requesttype: u8, index: u16) -> Option<&Interface> {
@@ -787,7 +892,7 @@ impl UsbredirHost {
 
             Self::send(
                 tx,
-                Packet::bulk_packet(id, ep, status, 0, stream_id, Bytes::new()),
+                Packet::bulk_packet(id, ep, status, completion.actual_len as u32, stream_id, Bytes::new()),
             )
             .await?;
         }
@@ -1010,12 +1115,13 @@ impl UsbredirHost {
         // Check device against filter
         if let Some(rules) = &self.filter_rules {
             let desc = self.device.device_descriptor();
+            let iface_classes = self.build_interface_classes();
             let dev_info = usbredir_proto::DeviceInfo {
                 device_class: desc.class(),
                 vendor_id: desc.vendor_id(),
                 product_id: desc.product_id(),
                 device_version_bcd: desc.device_version(),
-                interfaces: &[],
+                interfaces: &iface_classes,
             };
 
             let result = usbredir_proto::filter::check(
