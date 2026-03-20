@@ -1,0 +1,1074 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use nusb::transfer::{
+    Bulk, Buffer, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient,
+    TransferError,
+};
+use nusb::{Device, Interface, MaybeFuture};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+use tokio_util::codec::Framed;
+use usbredir_proto::codec::UsbredirCodec;
+use usbredir_proto::{
+    Cap, Caps, DataKind, DataPacket, Endpoint, FilterResult, FilterRule, Host, Packet,
+    ParserConfig, RequestKind, RequestPacket, Status, TransferType,
+};
+
+use crate::device::{build_device_connect, build_ep_info, build_interface_info};
+use crate::endpoint::{ep2i, new_endpoint_table, EndpointState, EndpointTable};
+use crate::error::{transfer_status, HostError};
+use crate::stream;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct HostConfig {
+    pub version: String,
+    pub caps: Caps,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            version: format!("usbredir-host-rs {}", env!("CARGO_PKG_VERSION")),
+            caps: Caps::new()
+                .with(Cap::ConnectDeviceVersion)
+                .with(Cap::Filter)
+                .with(Cap::DeviceDisconnectAck)
+                .with(Cap::EpInfoMaxPacketSize)
+                .with(Cap::Ids64Bits)
+                .with(Cap::BulkLength32Bits)
+                .with(Cap::BulkReceiving),
+        }
+    }
+}
+
+pub struct UsbredirHost {
+    device: Device,
+    speed: Option<nusb::Speed>,
+    interfaces: Vec<Interface>,
+    endpoints: EndpointTable,
+    alt_settings: [u8; 32],
+    active_config: u8,
+    filter_rules: Option<Vec<FilterRule>>,
+    disconnected: bool,
+    wait_disconnect_ack: bool,
+}
+
+impl UsbredirHost {
+    pub fn new(device: Device, speed: Option<nusb::Speed>) -> Self {
+        let active_config = device
+            .active_configuration()
+            .map(|c| c.configuration_value())
+            .unwrap_or(1);
+
+        Self {
+            device,
+            speed,
+            interfaces: Vec::new(),
+            endpoints: new_endpoint_table(),
+            alt_settings: [0; 32],
+            active_config,
+            filter_rules: None,
+            disconnected: false,
+            wait_disconnect_ack: false,
+        }
+    }
+
+    pub async fn run_on_transport<T: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        transport: T,
+        config: HostConfig,
+    ) -> Result<(), HostError> {
+        let parser_config = ParserConfig::new(&config.version).caps(config.caps);
+        let codec = UsbredirCodec::<Host>::new(parser_config);
+        let mut framed = Framed::new(transport, codec);
+
+        // Flush the auto-queued Hello packet before splitting.
+        // The Hello is in the parser's output buffer from Parser::new().
+        // Drain it into a temp buffer, then copy to Framed's write buffer.
+        let mut hello_bytes = bytes::BytesMut::new();
+        let parser = framed.codec_mut().parser_mut();
+        while let Some(chunk) = parser.drain() {
+            hello_bytes.extend_from_slice(&chunk);
+        }
+        if !hello_bytes.is_empty() {
+            framed.write_buffer_mut().extend_from_slice(&hello_bytes);
+        }
+        framed.flush().await.map_err(HostError::Protocol)?;
+
+        let (sink, stream) = framed.split();
+        self.run(stream, sink).await
+    }
+
+    pub async fn run<S, K>(
+        mut self,
+        mut rx: S,
+        mut tx: K,
+    ) -> Result<(), HostError>
+    where
+        S: Stream<Item = Result<Packet, usbredir_proto::Error>> + Unpin,
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let (usb_tx, mut usb_rx) = mpsc::channel::<Packet>(64);
+
+        loop {
+            tokio::select! {
+                item = rx.next() => {
+                    match item {
+                        Some(Ok(packet)) => {
+                            self.handle_guest_packet(packet, &usb_tx, &mut tx).await?;
+                        }
+                        Some(Err(e)) => {
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!("protocol error: {e}");
+                            let _ = e;
+                        }
+                        None => {
+                            // Guest disconnected
+                            break;
+                        }
+                    }
+                }
+                Some(packet) = usb_rx.recv() => {
+                    if self.disconnected {
+                        continue;
+                    }
+                    tx.send(packet).await.map_err(HostError::Protocol)?;
+                }
+            }
+        }
+
+        self.cancel_all_streams().await;
+        Ok(())
+    }
+
+    async fn send<K>(
+        tx: &mut K,
+        packet: Packet,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        tx.send(packet).await.map_err(HostError::Protocol)
+    }
+
+    async fn handle_guest_packet<K>(
+        &mut self,
+        packet: Packet,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        match packet {
+            Packet::Hello { caps, .. } => {
+                self.handle_hello(caps, usb_tx, tx).await?;
+            }
+            Packet::Request(req) => {
+                self.handle_request(req, usb_tx, tx).await?;
+            }
+            Packet::Data(data) => {
+                self.handle_data(data, tx).await?;
+            }
+            Packet::FilterReject => {
+                return Err(HostError::FilterRejected);
+            }
+            Packet::FilterFilter { rules } => {
+                self.handle_filter_filter(rules, tx).await?;
+            }
+            Packet::DeviceDisconnectAck => {
+                self.wait_disconnect_ack = false;
+            }
+            _ => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("unexpected packet: {packet}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_hello<K>(
+        &mut self,
+        _peer_caps: Caps,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        // Claim interfaces and send device info
+        self.claim_interfaces().await?;
+        self.send_device_info(tx).await?;
+        self.start_default_streams(usb_tx).await;
+        Ok(())
+    }
+
+    async fn claim_interfaces(&mut self) -> Result<(), HostError> {
+        self.interfaces.clear();
+
+        let config = match self.device.active_configuration() {
+            Ok(c) => c,
+            Err(e) => return Err(HostError::Usb(e.into())),
+        };
+
+        let iface_numbers: Vec<u8> = config
+            .interfaces()
+            .map(|i| i.interface_number())
+            .collect();
+
+        for iface_num in iface_numbers {
+            match self.device.detach_and_claim_interface(iface_num).wait() {
+                Ok(iface) => {
+                    self.interfaces.push(iface);
+                }
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("failed to claim interface {iface_num}: {e}");
+                    let _ = e;
+                }
+            }
+        }
+
+        self.update_endpoints();
+        Ok(())
+    }
+
+    fn update_endpoints(&mut self) {
+        // Reset all endpoints
+        self.endpoints = new_endpoint_table();
+
+        let config = match self.device.active_configuration() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+
+        for iface_group in config.interfaces() {
+            let iface_num = iface_group.interface_number();
+            let alt = self.alt_settings[iface_num as usize];
+            let desc = iface_group
+                .alt_settings()
+                .find(|d| d.alternate_setting() == alt)
+                .unwrap_or_else(|| iface_group.first_alt_setting());
+
+            for ep in desc.endpoints() {
+                let idx = ep2i(ep.address());
+                let nusb_tt = ep.transfer_type();
+                self.endpoints[idx] = EndpointState {
+                    ep_type: match nusb_tt {
+                        nusb::descriptors::TransferType::Control => TransferType::Control,
+                        nusb::descriptors::TransferType::Isochronous => TransferType::Iso,
+                        nusb::descriptors::TransferType::Bulk => TransferType::Bulk,
+                        nusb::descriptors::TransferType::Interrupt => TransferType::Interrupt,
+                    },
+                    interface: iface_num,
+                    interval: ep.interval(),
+                    max_packet_size: ep.max_packet_size() as u16,
+                    max_streams: 0,
+                    stream: None,
+                };
+            }
+        }
+    }
+
+    async fn send_device_info<K>(&self, tx: &mut K) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let config = match self.device.active_configuration() {
+            Ok(c) => c,
+            Err(e) => return Err(HostError::Usb(e.into())),
+        };
+
+        let iface_info = build_interface_info(&config, &self.alt_settings);
+        let ep_info = build_ep_info(&config, &self.alt_settings);
+        let dev_connect = build_device_connect(&self.device, self.speed);
+
+        Self::send(tx, Packet::interface_info(iface_info)).await?;
+        Self::send(tx, Packet::ep_info(ep_info)).await?;
+        Self::send(tx, Packet::device_connect(dev_connect)).await?;
+
+        Ok(())
+    }
+
+    async fn start_default_streams(&mut self, _usb_tx: &mpsc::Sender<Packet>) {
+        // Streams are started on-demand via StartInterruptReceiving / StartBulkReceiving
+    }
+
+    async fn handle_request<K>(
+        &mut self,
+        req: RequestPacket,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let id = req.id;
+        match req.kind {
+            RequestKind::Reset => {
+                self.handle_reset(id, tx).await?;
+            }
+            RequestKind::SetConfiguration { configuration } => {
+                self.handle_set_configuration(id, configuration, usb_tx, tx)
+                    .await?;
+            }
+            RequestKind::GetConfiguration => {
+                Self::send(
+                    tx,
+                    Packet::configuration_status(id, Status::Success, self.active_config),
+                )
+                .await?;
+            }
+            RequestKind::SetAltSetting { interface, alt } => {
+                self.handle_set_alt_setting(id, interface, alt, usb_tx, tx)
+                    .await?;
+            }
+            RequestKind::GetAltSetting { interface } => {
+                let alt = self.alt_settings[interface as usize];
+                Self::send(
+                    tx,
+                    Packet::alt_setting_status(id, Status::Success, interface, alt),
+                )
+                .await?;
+            }
+            RequestKind::StartIsoStream { endpoint, .. } => {
+                // ISO not supported by nusb
+                Self::send(
+                    tx,
+                    Packet::iso_stream_status(id, Status::IoError, endpoint),
+                )
+                .await?;
+            }
+            RequestKind::StopIsoStream { endpoint } => {
+                Self::send(
+                    tx,
+                    Packet::iso_stream_status(id, Status::Success, endpoint),
+                )
+                .await?;
+            }
+            RequestKind::StartInterruptReceiving { endpoint } => {
+                self.handle_start_interrupt_receiving(id, endpoint, usb_tx, tx)
+                    .await?;
+            }
+            RequestKind::StopInterruptReceiving { endpoint } => {
+                self.handle_stop_interrupt_receiving(id, endpoint, tx)
+                    .await?;
+            }
+            RequestKind::AllocBulkStreams {
+                endpoints,
+                no_streams,
+            } => {
+                // USB 3.0 bulk streams not supported by nusb
+                Self::send(
+                    tx,
+                    Packet::bulk_streams_status(id, endpoints, no_streams, Status::IoError),
+                )
+                .await?;
+            }
+            RequestKind::FreeBulkStreams { endpoints } => {
+                Self::send(
+                    tx,
+                    Packet::bulk_streams_status(id, endpoints, 0, Status::Success),
+                )
+                .await?;
+            }
+            RequestKind::CancelDataPacket => {
+                // Cancel is best-effort; we don't track individual one-shot transfers
+            }
+            RequestKind::StartBulkReceiving {
+                stream_id,
+                bytes_per_transfer,
+                endpoint,
+                no_transfers,
+            } => {
+                self.handle_start_bulk_receiving(
+                    id,
+                    stream_id,
+                    bytes_per_transfer,
+                    endpoint,
+                    no_transfers,
+                    usb_tx,
+                    tx,
+                )
+                .await?;
+            }
+            RequestKind::StopBulkReceiving {
+                stream_id,
+                endpoint,
+            } => {
+                self.handle_stop_bulk_receiving(id, stream_id, endpoint, tx)
+                    .await?;
+            }
+            _ => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("unhandled request: {}", req.kind);
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_reset<K>(
+        &mut self,
+        id: u64,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let status = match self.device.reset().wait() {
+            Ok(()) => Status::Success,
+            Err(_) => Status::IoError,
+        };
+        Self::send(
+            tx,
+            Packet::configuration_status(id, status, self.active_config),
+        )
+        .await
+    }
+
+    async fn handle_set_configuration<K>(
+        &mut self,
+        id: u64,
+        configuration: u8,
+        _usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        // Cancel all streams
+        self.cancel_all_streams().await;
+
+        // Release interfaces before changing configuration
+        self.interfaces.clear();
+
+        let status = if configuration == self.active_config {
+            // Same config — just re-claim interfaces
+            self.alt_settings = [0; 32];
+            if let Err(e) = self.claim_interfaces().await {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("failed to re-claim interfaces: {e}");
+                let _ = e;
+            }
+            Status::Success
+        } else {
+            match self.device.set_configuration(configuration).wait() {
+                Ok(()) => {
+                    self.active_config = configuration;
+                    self.alt_settings = [0; 32];
+                    if let Err(e) = self.claim_interfaces().await {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!("failed to re-claim interfaces: {e}");
+                        let _ = e;
+                    }
+                    Status::Success
+                }
+                Err(_) => Status::IoError,
+            }
+        };
+
+        // Send updated info
+        if status == Status::Success {
+            self.send_device_info_without_connect(tx).await?;
+        }
+
+        Self::send(tx, Packet::configuration_status(id, status, self.active_config)).await
+    }
+
+    async fn send_device_info_without_connect<K>(&self, tx: &mut K) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let config = match self.device.active_configuration() {
+            Ok(c) => c,
+            Err(_) => return Ok(()),
+        };
+
+        let iface_info = build_interface_info(&config, &self.alt_settings);
+        let ep_info = build_ep_info(&config, &self.alt_settings);
+
+        Self::send(tx, Packet::interface_info(iface_info)).await?;
+        Self::send(tx, Packet::ep_info(ep_info)).await?;
+        Ok(())
+    }
+
+    async fn handle_set_alt_setting<K>(
+        &mut self,
+        id: u64,
+        interface: u8,
+        alt: u8,
+        _usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        // Cancel streams on endpoints belonging to this interface
+        self.cancel_interface_streams(interface).await;
+
+        let status = if let Some(iface) = self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == interface)
+        {
+            if self.alt_settings[interface as usize] == alt {
+                // Already at the requested alt setting
+                Status::Success
+            } else {
+                match iface.set_alt_setting(alt).wait() {
+                    Ok(()) => {
+                        self.alt_settings[interface as usize] = alt;
+                        self.update_endpoints();
+                        Status::Success
+                    }
+                    Err(_) => Status::IoError,
+                }
+            }
+        } else {
+            Status::IoError
+        };
+
+        if status == Status::Success {
+            self.send_device_info_without_connect(tx).await?;
+        }
+
+        Self::send(tx, Packet::alt_setting_status(id, status, interface, alt)).await
+    }
+
+    async fn handle_data<K>(
+        &mut self,
+        data: DataPacket,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        match &data.kind {
+            DataKind::Control { .. } => {
+                self.handle_control_packet(data, tx).await?;
+            }
+            DataKind::Bulk { .. } => {
+                self.handle_bulk_packet(data, tx).await?;
+            }
+            DataKind::Interrupt { .. } => {
+                self.handle_interrupt_packet(data, tx).await?;
+            }
+            _ => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("unhandled data packet: {data}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_control_packet<K>(
+        &mut self,
+        data: DataPacket,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let DataKind::Control {
+            request,
+            requesttype,
+            value,
+            index,
+            length,
+        } = data.kind
+        else {
+            return Ok(());
+        };
+
+        let ep = data.endpoint;
+        let id = data.id;
+
+        // Decode bmRequestType fields
+        let control_type = match (requesttype >> 5) & 0x03 {
+            0 => ControlType::Standard,
+            1 => ControlType::Class,
+            2 => ControlType::Vendor,
+            _ => ControlType::Vendor,
+        };
+        let recipient = match requesttype & 0x0f {
+            0 => Recipient::Device,
+            1 => Recipient::Interface,
+            2 => Recipient::Endpoint,
+            _ => Recipient::Other,
+        };
+
+        // Find the interface to use for the control transfer
+        let iface = self.find_interface_for_control(requesttype, index);
+
+        if ep.is_input() {
+            // Control IN: device-to-host
+            let result = if let Some(iface) = iface {
+                iface
+                    .control_in(
+                        ControlIn {
+                            control_type,
+                            recipient,
+                            request,
+                            value,
+                            index,
+                            length,
+                        },
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
+            } else {
+                Err(TransferError::InvalidArgument)
+            };
+
+            let (status, resp_data) = match result {
+                Ok(buf) => (Status::Success, Bytes::from(buf)),
+                Err(e) => (transfer_status(&Err(e)), Bytes::new()),
+            };
+
+            Self::send(
+                tx,
+                Packet::control_packet(
+                    id,
+                    ep,
+                    request,
+                    requesttype,
+                    status,
+                    value,
+                    index,
+                    resp_data.len() as u16,
+                    resp_data,
+                ),
+            )
+            .await?;
+        } else {
+            // Control OUT: host-to-device
+            let result = if let Some(iface) = iface {
+                iface
+                    .control_out(
+                        ControlOut {
+                            control_type,
+                            recipient,
+                            request,
+                            value,
+                            index,
+                            data: &data.data,
+                        },
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
+            } else {
+                Err(TransferError::InvalidArgument)
+            };
+
+            let status = transfer_status(&result);
+
+            Self::send(
+                tx,
+                Packet::control_packet(id, ep, request, requesttype, status, value, index, 0, Bytes::new()),
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    fn find_interface_for_control(&self, requesttype: u8, index: u16) -> Option<&Interface> {
+        let recipient = requesttype & 0x0f;
+        match recipient {
+            // Interface recipient: index is the interface number
+            1 => {
+                let iface_num = (index & 0xff) as u8;
+                self.interfaces
+                    .iter()
+                    .find(|i| i.interface_number() == iface_num)
+            }
+            // Endpoint recipient: find by endpoint's interface
+            2 => {
+                let ep_addr = (index & 0xff) as u8;
+                let idx = ep2i(ep_addr);
+                let iface_num = self.endpoints[idx].interface;
+                self.interfaces
+                    .iter()
+                    .find(|i| i.interface_number() == iface_num)
+            }
+            // Device recipient or other: use first interface
+            _ => self.interfaces.first(),
+        }
+    }
+
+    async fn handle_bulk_packet<K>(
+        &mut self,
+        data: DataPacket,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let DataKind::Bulk {
+            length, stream_id, ..
+        } = data.kind
+        else {
+            return Ok(());
+        };
+
+        let ep = data.endpoint;
+        let id = data.id;
+        let ep_addr = ep.raw();
+        let idx = ep2i(ep_addr);
+        let iface_num = self.endpoints[idx].interface;
+        let max_pkt = self.endpoints[idx].max_packet_size;
+
+        let iface = match self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            Some(i) => i,
+            None => {
+                Self::send(
+                    tx,
+                    Packet::bulk_packet(id, ep, Status::IoError, 0, stream_id, Bytes::new()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        if ep.is_input() {
+            // Bulk IN
+            let mut ep_handle = match iface.endpoint::<Bulk, In>(ep_addr) {
+                Ok(e) => e,
+                Err(_) => {
+                    Self::send(
+                        tx,
+                        Packet::bulk_packet(id, ep, Status::IoError, 0, stream_id, Bytes::new()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let buf_size = round_up_packet_size(length as usize, max_pkt as usize);
+            ep_handle.submit(Buffer::new(buf_size));
+            let completion = ep_handle.next_complete().await;
+            let status = transfer_status(&completion.status);
+            let actual = completion.actual_len;
+            let resp_data = if actual > 0 {
+                Bytes::copy_from_slice(&completion.buffer[..actual])
+            } else {
+                Bytes::new()
+            };
+
+            Self::send(
+                tx,
+                Packet::bulk_packet(id, ep, status, actual as u32, stream_id, resp_data),
+            )
+            .await?;
+        } else {
+            // Bulk OUT
+            let mut ep_handle = match iface.endpoint::<Bulk, Out>(ep_addr) {
+                Ok(e) => e,
+                Err(_) => {
+                    Self::send(
+                        tx,
+                        Packet::bulk_packet(id, ep, Status::IoError, 0, stream_id, Bytes::new()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let buf = Buffer::from(data.data.to_vec());
+            ep_handle.submit(buf);
+            let completion = ep_handle.next_complete().await;
+            let status = transfer_status(&completion.status);
+
+            Self::send(
+                tx,
+                Packet::bulk_packet(id, ep, status, 0, stream_id, Bytes::new()),
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_interrupt_packet<K>(
+        &mut self,
+        data: DataPacket,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let DataKind::Interrupt { length: _ } = data.kind else {
+            return Ok(());
+        };
+
+        let ep = data.endpoint;
+        let id = data.id;
+        let ep_addr = ep.raw();
+        let idx = ep2i(ep_addr);
+        let iface_num = self.endpoints[idx].interface;
+        let iface = match self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            Some(i) => i,
+            None => {
+                Self::send(
+                    tx,
+                    Packet::interrupt_packet(id, ep, Status::IoError, 0, Bytes::new()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        // Interrupt OUT only (IN is handled via streaming)
+        if ep.is_output() {
+            let mut ep_handle = match iface.endpoint::<Interrupt, Out>(ep_addr) {
+                Ok(e) => e,
+                Err(_) => {
+                    Self::send(
+                        tx,
+                        Packet::interrupt_packet(id, ep, Status::IoError, 0, Bytes::new()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let buf = Buffer::from(data.data.to_vec());
+            ep_handle.submit(buf);
+            let completion = ep_handle.next_complete().await;
+            let status = transfer_status(&completion.status);
+
+            Self::send(
+                tx,
+                Packet::interrupt_packet(id, ep, status, 0, Bytes::new()),
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_start_interrupt_receiving<K>(
+        &mut self,
+        id: u64,
+        endpoint: Endpoint,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let ep_addr = endpoint.raw();
+        let idx = ep2i(ep_addr);
+
+        // Stop any existing stream
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        let iface_num = self.endpoints[idx].interface;
+        let max_pkt = self.endpoints[idx].max_packet_size;
+
+        let status = if let Some(iface) = self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            let handle = stream::spawn_interrupt_stream(
+                iface.clone(),
+                ep_addr,
+                max_pkt,
+                usb_tx.clone(),
+            );
+            self.endpoints[idx].stream = Some(handle);
+            Status::Success
+        } else {
+            Status::IoError
+        };
+
+        Self::send(
+            tx,
+            Packet::interrupt_receiving_status(id, status, endpoint),
+        )
+        .await
+    }
+
+    async fn handle_stop_interrupt_receiving<K>(
+        &mut self,
+        id: u64,
+        endpoint: Endpoint,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let idx = ep2i(endpoint.raw());
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        Self::send(
+            tx,
+            Packet::interrupt_receiving_status(id, Status::Success, endpoint),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_start_bulk_receiving<K>(
+        &mut self,
+        id: u64,
+        stream_id: u32,
+        bytes_per_transfer: u32,
+        endpoint: Endpoint,
+        no_transfers: u8,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let ep_addr = endpoint.raw();
+        let idx = ep2i(ep_addr);
+
+        // Stop any existing stream
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        let iface_num = self.endpoints[idx].interface;
+        let max_pkt = self.endpoints[idx].max_packet_size;
+
+        let status = if let Some(iface) = self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            let handle = stream::spawn_bulk_stream(
+                iface.clone(),
+                ep_addr,
+                bytes_per_transfer,
+                no_transfers,
+                stream_id,
+                max_pkt,
+                usb_tx.clone(),
+            );
+            self.endpoints[idx].stream = Some(handle);
+            Status::Success
+        } else {
+            Status::IoError
+        };
+
+        Self::send(
+            tx,
+            Packet::bulk_receiving_status(id, stream_id, endpoint, status),
+        )
+        .await
+    }
+
+    async fn handle_stop_bulk_receiving<K>(
+        &mut self,
+        id: u64,
+        stream_id: u32,
+        endpoint: Endpoint,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let idx = ep2i(endpoint.raw());
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        Self::send(
+            tx,
+            Packet::bulk_receiving_status(id, stream_id, endpoint, Status::Success),
+        )
+        .await
+    }
+
+    async fn handle_filter_filter<K>(
+        &mut self,
+        rules: Vec<FilterRule>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        self.filter_rules = Some(rules);
+
+        // Check device against filter
+        if let Some(rules) = &self.filter_rules {
+            let desc = self.device.device_descriptor();
+            let dev_info = usbredir_proto::DeviceInfo {
+                device_class: desc.class(),
+                vendor_id: desc.vendor_id(),
+                product_id: desc.product_id(),
+                device_version_bcd: desc.device_version(),
+                interfaces: &[],
+            };
+
+            let result = usbredir_proto::filter::check(
+                rules,
+                &dev_info,
+                usbredir_proto::CheckFlags::empty(),
+            );
+
+            if matches!(result, Ok(FilterResult::Deny)) {
+                // Send disconnect
+                self.disconnect(tx).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn disconnect<K>(&mut self, tx: &mut K) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        self.cancel_all_streams().await;
+        self.interfaces.clear();
+        self.disconnected = true;
+        Self::send(tx, Packet::DeviceDisconnect).await?;
+        self.wait_disconnect_ack = true;
+        Ok(())
+    }
+
+    async fn cancel_all_streams(&mut self) {
+        for ep_state in &mut self.endpoints {
+            if let Some(handle) = ep_state.stream.take() {
+                handle.stop().await;
+            }
+        }
+    }
+
+    async fn cancel_interface_streams(&mut self, interface: u8) {
+        for ep_state in &mut self.endpoints {
+            if ep_state.interface == interface {
+                if let Some(handle) = ep_state.stream.take() {
+                    handle.stop().await;
+                }
+            }
+        }
+    }
+}
+
+fn round_up_packet_size(size: usize, max_packet_size: usize) -> usize {
+    if max_packet_size == 0 {
+        return size.max(64);
+    }
+    let size = size.max(max_packet_size);
+    size.div_ceil(max_packet_size) * max_packet_size
+}
