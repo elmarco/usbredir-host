@@ -52,6 +52,7 @@ pub struct UsbredirHost {
     alt_settings: [u8; 32],
     active_config: u8,
     filter_rules: Option<Vec<FilterRule>>,
+    reset: bool,
     disconnected: bool,
     wait_disconnect_ack: bool,
 }
@@ -71,6 +72,7 @@ impl UsbredirHost {
             alt_settings: [0; 32],
             active_config,
             filter_rules: None,
+            reset: false,
             disconnected: false,
             wait_disconnect_ack: false,
         }
@@ -309,7 +311,7 @@ impl UsbredirHost {
         let id = req.id;
         match req.kind {
             RequestKind::Reset => {
-                self.handle_reset(id, tx).await?;
+                self.handle_reset().await;
             }
             RequestKind::SetConfiguration { configuration } => {
                 self.handle_set_configuration(id, configuration, usb_tx, tx)
@@ -410,23 +412,20 @@ impl UsbredirHost {
         Ok(())
     }
 
-    async fn handle_reset<K>(
-        &mut self,
-        id: u64,
-        tx: &mut K,
-    ) -> Result<(), HostError>
-    where
-        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
-    {
-        let status = match self.device.reset().wait() {
-            Ok(()) => Status::Success,
-            Err(_) => Status::IoError,
-        };
-        Self::send(
-            tx,
-            Packet::configuration_status(id, status, self.active_config),
-        )
-        .await
+    async fn handle_reset(&mut self) {
+        // Reset is fire-and-forget in the usbredir protocol — no response is sent.
+        // Cancel pending streams and reset the device.
+        self.cancel_all_streams().await;
+
+        match self.device.reset().wait() {
+            Ok(()) => {
+                self.reset = true;
+            }
+            Err(_e) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("device reset failed: {_e}");
+            }
+        }
     }
 
     async fn handle_set_configuration<K>(
