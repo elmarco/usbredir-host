@@ -16,7 +16,7 @@ pub fn nusb_speed(speed: Option<nusb::Speed>) -> Speed {
     }
 }
 
-fn nusb_transfer_type(tt: nusb::descriptors::TransferType) -> TransferType {
+pub fn nusb_transfer_type(tt: nusb::descriptors::TransferType) -> TransferType {
     match tt {
         nusb::descriptors::TransferType::Control => TransferType::Control,
         nusb::descriptors::TransferType::Isochronous => TransferType::Iso,

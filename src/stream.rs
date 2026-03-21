@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use usbredir_proto::{Endpoint, Packet};
 
+use crate::endpoint::round_up_packet_size;
 use crate::error::transfer_status;
 
 pub struct StreamHandle {
@@ -35,7 +36,18 @@ pub fn spawn_interrupt_stream(
         let endpoint = Endpoint::new(ep_addr);
         let mut ep = match interface.endpoint::<Interrupt, In>(ep_addr) {
             Ok(ep) => ep,
-            Err(_) => return,
+            Err(_) => {
+                let _ = tx
+                    .send(Packet::interrupt_packet(
+                        0,
+                        endpoint,
+                        usbredir_proto::Status::IoError,
+                        0,
+                        Bytes::new(),
+                    ))
+                    .await;
+                return;
+            }
         };
 
         let buf_size = round_up_packet_size(max_packet_size as usize, max_packet_size as usize);
@@ -100,7 +112,19 @@ pub fn spawn_bulk_stream(
         let endpoint = Endpoint::new(ep_addr);
         let mut ep = match interface.endpoint::<Bulk, In>(ep_addr) {
             Ok(ep) => ep,
-            Err(_) => return,
+            Err(_) => {
+                let _ = tx
+                    .send(Packet::buffered_bulk_packet(
+                        0,
+                        stream_id,
+                        0,
+                        endpoint,
+                        usbredir_proto::Status::IoError,
+                        Bytes::new(),
+                    ))
+                    .await;
+                return;
+            }
         };
 
         let buf_size = round_up_packet_size(bytes_per_transfer as usize, max_packet_size as usize);
@@ -151,11 +175,3 @@ pub fn spawn_bulk_stream(
     StreamHandle { cancel, join }
 }
 
-/// Round up buffer size to a multiple of max_packet_size for IN transfers.
-fn round_up_packet_size(size: usize, max_packet_size: usize) -> usize {
-    if max_packet_size == 0 {
-        return size.max(64);
-    }
-    let size = size.max(max_packet_size);
-    size.div_ceil(max_packet_size) * max_packet_size
-}

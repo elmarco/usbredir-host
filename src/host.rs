@@ -16,12 +16,17 @@ use usbredir_proto::{
     ParserConfig, RequestKind, RequestPacket, Status, TransferType,
 };
 
-use crate::device::{build_device_connect, build_ep_info, build_interface_info};
-use crate::endpoint::{ep2i, new_endpoint_table, EndpointState, EndpointTable};
+use crate::device::{build_device_connect, build_ep_info, build_interface_info, nusb_transfer_type};
+use crate::endpoint::{ep2i, new_endpoint_table, round_up_packet_size, EndpointState, EndpointTable};
 use crate::error::{transfer_status, HostError};
 use crate::stream;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+// USB standard request constants
+const USB_REQ_CLEAR_FEATURE: u8 = 0x01;
+const USB_FEATURE_ENDPOINT_HALT: u16 = 0x00;
+const USB_RECIP_ENDPOINT: u8 = 2;
 
 pub struct HostConfig {
     pub version: String,
@@ -52,6 +57,7 @@ pub struct UsbredirHost {
     alt_settings: [u8; 32],
     active_config: u8,
     filter_rules: Option<Vec<FilterRule>>,
+    peer_caps: Caps,
     reset: bool,
     disconnected: bool,
     wait_disconnect_ack: bool,
@@ -72,6 +78,7 @@ impl UsbredirHost {
             alt_settings: [0; 32],
             active_config,
             filter_rules: None,
+            peer_caps: Caps::new(),
             reset: false,
             disconnected: false,
             wait_disconnect_ack: false,
@@ -125,7 +132,7 @@ impl UsbredirHost {
                         Some(Err(e)) => {
                             #[cfg(feature = "tracing")]
                             tracing::warn!("protocol error: {e}");
-                            let _ = e;
+                            return Err(HostError::Protocol(e));
                         }
                         None => {
                             // Guest disconnected
@@ -137,7 +144,14 @@ impl UsbredirHost {
                     if self.disconnected {
                         continue;
                     }
-                    tx.send(packet).await.map_err(HostError::Protocol)?;
+                    tx.feed(packet).await.map_err(HostError::Protocol)?;
+                    // Drain any additional queued packets before flushing
+                    while let Ok(packet) = usb_rx.try_recv() {
+                        if !self.disconnected {
+                            tx.feed(packet).await.map_err(HostError::Protocol)?;
+                        }
+                    }
+                    tx.flush().await.map_err(HostError::Protocol)?;
                 }
             }
         }
@@ -194,17 +208,17 @@ impl UsbredirHost {
 
     async fn handle_hello<K>(
         &mut self,
-        _peer_caps: Caps,
+        peer_caps: Caps,
         usb_tx: &mpsc::Sender<Packet>,
         tx: &mut K,
     ) -> Result<(), HostError>
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
-        // Claim interfaces and send device info
+        self.peer_caps = peer_caps;
         self.claim_interfaces().await?;
         self.send_device_info(tx).await?;
-        self.start_default_streams(usb_tx).await;
+        let _ = usb_tx;
         Ok(())
     }
 
@@ -249,6 +263,9 @@ impl UsbredirHost {
 
         for iface_group in config.interfaces() {
             let iface_num = iface_group.interface_number();
+            if iface_num as usize >= self.alt_settings.len() {
+                continue;
+            }
             let alt = self.alt_settings[iface_num as usize];
             let desc = iface_group
                 .alt_settings()
@@ -257,14 +274,8 @@ impl UsbredirHost {
 
             for ep in desc.endpoints() {
                 let idx = ep2i(ep.address());
-                let nusb_tt = ep.transfer_type();
                 self.endpoints[idx] = EndpointState {
-                    ep_type: match nusb_tt {
-                        nusb::descriptors::TransferType::Control => TransferType::Control,
-                        nusb::descriptors::TransferType::Isochronous => TransferType::Iso,
-                        nusb::descriptors::TransferType::Bulk => TransferType::Bulk,
-                        nusb::descriptors::TransferType::Interrupt => TransferType::Interrupt,
-                    },
+                    ep_type: nusb_transfer_type(ep.transfer_type()),
                     interface: iface_num,
                     interval: ep.interval(),
                     max_packet_size: ep.max_packet_size() as u16,
@@ -293,10 +304,6 @@ impl UsbredirHost {
         Self::send(tx, Packet::device_connect(dev_connect)).await?;
 
         Ok(())
-    }
-
-    async fn start_default_streams(&mut self, _usb_tx: &mpsc::Sender<Packet>) {
-        // Streams are started on-demand via StartInterruptReceiving / StartBulkReceiving
     }
 
     async fn handle_request<K>(
@@ -531,6 +538,14 @@ impl UsbredirHost {
         // Cancel streams on endpoints belonging to this interface
         self.cancel_interface_streams(interface).await;
 
+        if interface as usize >= self.alt_settings.len() {
+            return Self::send(
+                tx,
+                Packet::alt_setting_status(id, Status::Inval, interface, alt),
+            )
+            .await;
+        }
+
         let status = if let Some(iface) = self
             .interfaces
             .iter()
@@ -623,10 +638,9 @@ impl UsbredirHost {
         };
 
         // Intercept CLEAR_FEATURE(ENDPOINT_HALT) and use clear_halt
-        // USB spec: recipient=Endpoint, request=CLEAR_FEATURE(0x01), value=ENDPOINT_HALT(0x00)
         if recipient == Recipient::Endpoint
-            && request == 0x01
-            && value == 0
+            && request == USB_REQ_CLEAR_FEATURE
+            && value == USB_FEATURE_ENDPOINT_HALT
             && !ep.is_input()
         {
             let ep_addr = (index & 0xff) as u8;
@@ -676,6 +690,7 @@ impl UsbredirHost {
                 Err(e) => (transfer_status(&Err(e)), Bytes::new()),
             };
 
+            debug_assert!(resp_data.len() <= u16::MAX as usize, "control response data exceeds u16::MAX");
             Self::send(
                 tx,
                 Packet::control_packet(
@@ -760,25 +775,6 @@ impl UsbredirHost {
         }
     }
 
-    fn build_interface_classes(&self) -> Vec<(u8, u8, u8)> {
-        let config = match self.device.active_configuration() {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-        config
-            .interfaces()
-            .map(|iface_group| {
-                let iface_num = iface_group.interface_number();
-                let alt = self.alt_settings[iface_num as usize];
-                let desc = iface_group
-                    .alt_settings()
-                    .find(|d| d.alternate_setting() == alt)
-                    .unwrap_or_else(|| iface_group.first_alt_setting());
-                (desc.class(), desc.subclass(), desc.protocol())
-            })
-            .collect()
-    }
-
     fn find_interface_for_control(&self, requesttype: u8, index: u16) -> Option<&Interface> {
         let recipient = requesttype & 0x0f;
         match recipient {
@@ -790,7 +786,7 @@ impl UsbredirHost {
                     .find(|i| i.interface_number() == iface_num)
             }
             // Endpoint recipient: find by endpoint's interface
-            2 => {
+            USB_RECIP_ENDPOINT => {
                 let ep_addr = (index & 0xff) as u8;
                 let idx = ep2i(ep_addr);
                 let iface_num = self.endpoints[idx].interface;
@@ -1110,30 +1106,49 @@ impl UsbredirHost {
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
-        self.filter_rules = Some(rules);
+        // Check device against filter before storing
+        let desc = self.device.device_descriptor();
+        let config = self.device.active_configuration().ok();
+        let iface_classes: Vec<(u8, u8, u8)> = config
+            .iter()
+            .flat_map(|c| {
+                c.interfaces().map(|iface_group| {
+                    let iface_num = iface_group.interface_number();
+                    let alt = if (iface_num as usize) < self.alt_settings.len() {
+                        self.alt_settings[iface_num as usize]
+                    } else {
+                        0
+                    };
+                    let desc = iface_group
+                        .alt_settings()
+                        .find(|d| d.alternate_setting() == alt)
+                        .unwrap_or_else(|| iface_group.first_alt_setting());
+                    (desc.class(), desc.subclass(), desc.protocol())
+                })
+            })
+            .collect();
 
-        // Check device against filter
-        if let Some(rules) = &self.filter_rules {
-            let desc = self.device.device_descriptor();
-            let iface_classes = self.build_interface_classes();
-            let dev_info = usbredir_proto::DeviceInfo {
-                device_class: desc.class(),
-                vendor_id: desc.vendor_id(),
-                product_id: desc.product_id(),
-                device_version_bcd: desc.device_version(),
-                interfaces: &iface_classes,
-            };
+        let dev_info = usbredir_proto::DeviceInfo {
+            device_class: desc.class(),
+            vendor_id: desc.vendor_id(),
+            product_id: desc.product_id(),
+            device_version_bcd: desc.device_version(),
+            interfaces: &iface_classes,
+        };
 
-            let result = usbredir_proto::filter::check(
-                rules,
+        let should_disconnect = matches!(
+            usbredir_proto::filter::check(
+                &rules,
                 &dev_info,
                 usbredir_proto::CheckFlags::empty(),
-            );
+            ),
+            Ok(FilterResult::Deny)
+        );
 
-            if matches!(result, Ok(FilterResult::Deny)) {
-                // Send disconnect
-                self.disconnect(tx).await?;
-            }
+        self.filter_rules = Some(rules);
+
+        if should_disconnect {
+            self.disconnect(tx).await?;
         }
 
         Ok(())
@@ -1152,28 +1167,21 @@ impl UsbredirHost {
     }
 
     async fn cancel_all_streams(&mut self) {
-        for ep_state in &mut self.endpoints {
-            if let Some(handle) = ep_state.stream.take() {
-                handle.stop().await;
-            }
-        }
+        let handles: Vec<_> = self
+            .endpoints
+            .iter_mut()
+            .filter_map(|ep_state| ep_state.stream.take())
+            .collect();
+        futures::future::join_all(handles.into_iter().map(|h| h.stop())).await;
     }
 
     async fn cancel_interface_streams(&mut self, interface: u8) {
-        for ep_state in &mut self.endpoints {
-            if ep_state.interface == interface {
-                if let Some(handle) = ep_state.stream.take() {
-                    handle.stop().await;
-                }
-            }
-        }
+        let handles: Vec<_> = self
+            .endpoints
+            .iter_mut()
+            .filter(|ep_state| ep_state.interface == interface)
+            .filter_map(|ep_state| ep_state.stream.take())
+            .collect();
+        futures::future::join_all(handles.into_iter().map(|h| h.stop())).await;
     }
-}
-
-fn round_up_packet_size(size: usize, max_packet_size: usize) -> usize {
-    if max_packet_size == 0 {
-        return size.max(64);
-    }
-    let size = size.max(max_packet_size);
-    size.div_ceil(max_packet_size) * max_packet_size
 }

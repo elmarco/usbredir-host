@@ -51,7 +51,7 @@ async fn main() {
         process::exit(1);
     });
 
-    let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}"))
         .await
         .unwrap_or_else(|e| {
             eprintln!("Failed to bind to port {port}: {e}");

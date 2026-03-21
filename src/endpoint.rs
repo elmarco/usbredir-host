@@ -9,12 +9,6 @@ pub fn ep2i(addr: u8) -> usize {
     (((addr & 0x80) >> 3) | (addr & 0x0f)) as usize
 }
 
-/// Convert back from EP2I index to endpoint address.
-#[inline]
-pub fn i2ep(i: usize) -> u8 {
-    ((i as u8 & 0x10) << 3) | (i as u8 & 0x0f)
-}
-
 pub struct EndpointState {
     pub ep_type: TransferType,
     pub interface: u8,
@@ -43,6 +37,16 @@ pub fn new_endpoint_table() -> EndpointTable {
     std::array::from_fn(|_| EndpointState::default())
 }
 
+/// Round up buffer size to a multiple of max_packet_size for IN transfers.
+pub fn round_up_packet_size(size: usize, max_packet_size: usize) -> usize {
+    if max_packet_size == 0 {
+        return size.max(64);
+    }
+    let size = size.max(max_packet_size);
+    size.div_ceil(max_packet_size) * max_packet_size
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,13 +64,6 @@ mod tests {
         // IN endpoints: addr 0x80-0x8F → index 16-31
         for n in 0..16u8 {
             assert_eq!(ep2i(0x80 | n), 16 + n as usize);
-        }
-    }
-
-    #[test]
-    fn i2ep_roundtrip() {
-        for addr in [0x00, 0x01, 0x02, 0x0F, 0x80, 0x81, 0x82, 0x8F] {
-            assert_eq!(i2ep(ep2i(addr)), addr);
         }
     }
 
