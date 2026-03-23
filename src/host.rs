@@ -128,6 +128,9 @@ impl UsbredirHost {
                     match item {
                         Some(Ok(packet)) => {
                             self.handle_guest_packet(packet, &usb_tx, &mut tx).await?;
+                            if self.disconnected && !self.wait_disconnect_ack {
+                                break;
+                            }
                         }
                         Some(Err(e)) => {
                             #[cfg(feature = "tracing")]

@@ -52,6 +52,9 @@ pub fn build_interface_info(
 
     for iface_group in config.interfaces() {
         let iface_num = iface_group.interface_number();
+        if iface_num as usize >= 32 {
+            continue;
+        }
         let alt = alt_settings[iface_num as usize];
         let desc = iface_group
             .alt_settings()
@@ -86,6 +89,9 @@ pub fn build_ep_info(
 
     for iface_group in config.interfaces() {
         let iface_num = iface_group.interface_number();
+        if iface_num as usize >= 32 {
+            continue;
+        }
         let alt = alt_settings[iface_num as usize];
         let desc = iface_group
             .alt_settings()

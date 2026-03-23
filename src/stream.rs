@@ -85,9 +85,13 @@ pub fn spawn_interrupt_stream(
                         return;
                     }
 
-                    // Resubmit
-                    let buf = Buffer::new(buf_size);
-                    ep.submit(buf);
+                    if status == usbredir_proto::Status::Success {
+                        // Resubmit
+                        let buf = Buffer::new(buf_size);
+                        ep.submit(buf);
+                    } else {
+                        return;
+                    }
                 }
             }
         }
@@ -164,9 +168,13 @@ pub fn spawn_bulk_stream(
                         return;
                     }
 
-                    // Resubmit
-                    let buf = Buffer::new(buf_size);
-                    ep.submit(buf);
+                    if status == usbredir_proto::Status::Success {
+                        // Resubmit
+                        let buf = Buffer::new(buf_size);
+                        ep.submit(buf);
+                    } else {
+                        return;
+                    }
                 }
             }
         }
