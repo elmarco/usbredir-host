@@ -284,6 +284,8 @@ impl UsbredirHost {
         for iface_num in iface_numbers {
             match self.device.detach_and_claim_interface(iface_num).wait() {
                 Ok(iface) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!("claimed interface {iface_num}");
                     self.interfaces.push(iface);
                 }
                 Err(e) => {
@@ -478,6 +480,7 @@ impl UsbredirHost {
         Ok(())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn handle_reset(&mut self) {
         // Reset is fire-and-forget in the usbredir protocol — no response is sent.
         if self.disconnected || self.reset || self.do_not_reset {
@@ -509,6 +512,7 @@ impl UsbredirHost {
         }
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id, configuration)))]
     async fn handle_set_configuration<K>(
         &mut self,
         id: u64,
@@ -546,6 +550,8 @@ impl UsbredirHost {
 
         let status = match self.device.set_configuration(configuration).wait() {
             Ok(()) => {
+                #[cfg(feature = "tracing")]
+                tracing::debug!("set configuration {configuration}");
                 self.active_config = configuration;
                 Status::Success
             }
@@ -585,6 +591,7 @@ impl UsbredirHost {
         Ok(())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id, interface, alt)))]
     async fn handle_set_alt_setting<K>(
         &mut self,
         id: u64,
@@ -617,6 +624,8 @@ impl UsbredirHost {
             // Always call set_alt_setting (even if same) to reset data toggles
             match iface.set_alt_setting(alt).wait() {
                 Ok(()) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!("set alt setting: iface={interface} alt={alt}");
                     self.alt_settings[interface as usize] = alt;
                     self.update_endpoints();
                     Status::Success
@@ -667,6 +676,7 @@ impl UsbredirHost {
         Ok(())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id = data.id, ep = %data.endpoint)))]
     async fn handle_control_packet<K>(
         &mut self,
         data: DataPacket,
@@ -867,6 +877,7 @@ impl UsbredirHost {
         }
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id = data.id, ep = %data.endpoint)))]
     async fn handle_bulk_packet<K>(
         &mut self,
         data: DataPacket,
@@ -966,6 +977,7 @@ impl UsbredirHost {
         Ok(())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id = data.id, ep = %data.endpoint)))]
     async fn handle_interrupt_packet<K>(
         &mut self,
         data: DataPacket,
@@ -1163,6 +1175,7 @@ impl UsbredirHost {
         Self::send(tx, Packet::iso_stream_status(id, Status::Success, endpoint)).await
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(id = data.id, ep = %data.endpoint)))]
     async fn handle_iso_packet<K>(
         &mut self,
         data: DataPacket,
@@ -1366,10 +1379,13 @@ impl UsbredirHost {
         Ok(())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn disconnect<K>(&mut self, tx: &mut K) -> Result<(), HostError>
     where
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
+        #[cfg(feature = "tracing")]
+        tracing::info!("device disconnected");
         self.cancel_all_streams().await;
         self.interfaces.clear();
         self.disconnected = true;
