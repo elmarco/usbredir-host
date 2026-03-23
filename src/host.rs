@@ -1027,7 +1027,7 @@ impl UsbredirHost {
         let idx = ep2i(ep_addr);
 
         // Stop any existing stream
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1069,7 +1069,7 @@ impl UsbredirHost {
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
         let idx = ep2i(endpoint.raw());
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1097,7 +1097,7 @@ impl UsbredirHost {
         let idx = ep2i(ep_addr);
 
         // Stop any existing stream
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1137,7 +1137,7 @@ impl UsbredirHost {
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
         let idx = ep2i(endpoint.raw());
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1233,7 +1233,7 @@ impl UsbredirHost {
         let idx = ep2i(ep_addr);
 
         // Stop any existing stream
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1279,7 +1279,7 @@ impl UsbredirHost {
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
         let idx = ep2i(endpoint.raw());
-        if let Some(handle) = self.endpoints[idx].stream.take() {
+        if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
 
@@ -1359,21 +1359,20 @@ impl UsbredirHost {
     }
 
     async fn cancel_all_streams(&mut self) {
-        let handles: Vec<_> = self
-            .endpoints
-            .iter_mut()
-            .filter_map(|ep_state| ep_state.stream.take())
-            .collect();
-        futures::future::join_all(handles.into_iter().map(|h| h.stop())).await;
+        for ep_state in self.endpoints.iter_mut() {
+            if let Some(mut handle) = ep_state.stream.take() {
+                handle.stop().await;
+            }
+        }
     }
 
     async fn cancel_interface_streams(&mut self, interface: u8) {
-        let handles: Vec<_> = self
-            .endpoints
-            .iter_mut()
-            .filter(|ep_state| ep_state.interface == interface)
-            .filter_map(|ep_state| ep_state.stream.take())
-            .collect();
-        futures::future::join_all(handles.into_iter().map(|h| h.stop())).await;
+        for ep_state in self.endpoints.iter_mut() {
+            if ep_state.interface == interface {
+                if let Some(mut handle) = ep_state.stream.take() {
+                    handle.stop().await;
+                }
+            }
+        }
     }
 }

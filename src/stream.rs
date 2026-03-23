@@ -12,14 +12,22 @@ use crate::endpoint::round_up_packet_size;
 use crate::error::transfer_status;
 
 pub struct StreamHandle {
-    pub cancel: CancellationToken,
-    pub join: JoinHandle<()>,
+    cancel: CancellationToken,
+    join: Option<JoinHandle<()>>,
 }
 
 impl StreamHandle {
-    pub async fn stop(self) {
+    pub async fn stop(&mut self) {
         self.cancel.cancel();
-        let _ = self.join.await;
+        if let Some(join) = self.join.take() {
+            let _ = join.await;
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -118,7 +126,7 @@ pub fn spawn_interrupt_stream(
         }
     });
 
-    StreamHandle { cancel, join }
+    StreamHandle { cancel, join: Some(join) }
 }
 
 pub fn spawn_bulk_stream(
@@ -220,7 +228,7 @@ pub fn spawn_bulk_stream(
         }
     });
 
-    StreamHandle { cancel, join }
+    StreamHandle { cancel, join: Some(join) }
 }
 
 pub fn spawn_iso_stream(
@@ -315,5 +323,5 @@ pub fn spawn_iso_stream(
         }
     });
 
-    StreamHandle { cancel, join }
+    StreamHandle { cancel, join: Some(join) }
 }
