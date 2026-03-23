@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use nusb::transfer::{Buffer, Bulk, In, Interrupt, TransferError};
+use nusb::transfer::{Buffer, Bulk, In, Interrupt, Out, TransferError};
 use nusb::Interface;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -290,7 +290,11 @@ pub fn spawn_iso_stream(
                             let slice = &completion.buffer[pkt_result.offset..pkt_result.offset + pkt_result.actual_length];
                             (Status::Success, Bytes::copy_from_slice(slice))
                         } else if pkt_result.status == 0 {
-                            (Status::Success, Bytes::new())
+                            // Skip empty successful packets — no data to deliver.
+                            // Reduces wire overhead for devices like webcams where
+                            // most microframes are empty between data bursts.
+                            next_id = next_id.wrapping_add(1);
+                            continue;
                         } else if pkt_result.status == -75 {
                             // -EOVERFLOW: device sent more data than expected (babble)
                             (Status::Babble, Bytes::new())
@@ -319,6 +323,138 @@ pub fn spawn_iso_stream(
 
                     // Resubmit even on partial errors — iso is best-effort
                     ep.submit(Buffer::new(buf_size), pkt_size);
+                }
+            }
+        }
+    });
+
+    StreamHandle { cancel, join: Some(join) }
+}
+
+/// A single ISO packet from the guest, to be buffered into a multi-packet URB.
+pub struct IsoOutPacket {
+    pub id: u64,
+    pub data: Bytes,
+}
+
+/// Spawn a buffered ISO OUT stream.
+///
+/// Receives individual ISO packets from the guest via `rx`, batches them into
+/// multi-packet URBs (`pkts_per_urb` packets each), and keeps up to `no_urbs`
+/// URBs in flight. The stream doesn't start submitting until half the buffer
+/// space is pre-filled, matching the C usbredirhost behavior.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_iso_out_stream(
+    interface: Interface,
+    ep_addr: u8,
+    pkts_per_urb: usize,
+    no_urbs: usize,
+    max_packet_size: u16,
+    mut rx: mpsc::Receiver<IsoOutPacket>,
+    disconnect: Arc<Notify>,
+) -> StreamHandle {
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+
+    let join = tokio::spawn(async move {
+        let endpoint = Endpoint::new(ep_addr);
+        let pkt_size = max_packet_size as usize;
+
+        let mut ep = match interface.iso_endpoint::<Out>(ep_addr, pkts_per_urb) {
+            Ok(ep) => ep,
+            Err(_) => {
+                let _ = endpoint;
+                return;
+            }
+        };
+
+        let buf_size = pkts_per_urb * pkt_size;
+        // Half-buffer threshold: don't start submitting until this many packets
+        // are buffered. This primes the host controller for continuous playback.
+        let half_buffer_pkts = (pkts_per_urb * no_urbs) / 2;
+
+        let mut current_buf = vec![0u8; buf_size];
+        let mut current_pkt_idx: usize = 0;
+        let mut stream_started = false;
+        let mut drop_packets: usize = 0;
+        // Pre-start buffering: filled URBs waiting to be submitted
+        let mut buffered_urbs: Vec<Buffer> = Vec::with_capacity(no_urbs);
+
+        loop {
+            let has_pending = ep.pending() > 0;
+
+            tokio::select! {
+                _ = token.cancelled() => {
+                    ep.cancel_all();
+                    while ep.pending() > 0 {
+                        ep.next_complete().await;
+                    }
+                    return;
+                }
+
+                recv = rx.recv() => {
+                    let Some(pkt) = recv else { return; };
+
+                    if drop_packets > 0 {
+                        drop_packets -= 1;
+                        continue;
+                    }
+
+                    // Overflow: all URB slots are in-flight, nowhere to buffer
+                    if stream_started && ep.pending() >= no_urbs {
+                        #[cfg(feature = "tracing")]
+                        tracing::debug!("iso out overflow on ep {ep_addr:#04x}, dropping packets");
+                        drop_packets = half_buffer_pkts;
+                        continue;
+                    }
+
+                    // Copy packet data into the current URB buffer
+                    let offset = current_pkt_idx * pkt_size;
+                    let len = pkt.data.len().min(pkt_size);
+                    current_buf[offset..offset + len].copy_from_slice(&pkt.data[..len]);
+                    if len < pkt_size {
+                        current_buf[offset + len..offset + pkt_size].fill(0);
+                    }
+                    current_pkt_idx += 1;
+
+                    if current_pkt_idx == pkts_per_urb {
+                        // URB is full
+                        let buf = Buffer::from(current_buf.clone());
+                        current_pkt_idx = 0;
+
+                        if stream_started {
+                            ep.submit(buf, pkt_size);
+                        } else {
+                            buffered_urbs.push(buf);
+
+                            let buffered_pkts = buffered_urbs.len() * pkts_per_urb;
+                            if buffered_pkts >= half_buffer_pkts {
+                                // Start stream: submit all buffered URBs
+                                stream_started = true;
+                                for urb in buffered_urbs.drain(..) {
+                                    ep.submit(urb, pkt_size);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                completion = ep.next_complete(), if has_pending => {
+                    if matches!(completion.status, Err(TransferError::Disconnected)) {
+                        disconnect.notify_one();
+                        return;
+                    }
+
+                    // Check for underflow: no more URBs in flight
+                    if ep.pending() == 0 && stream_started {
+                        #[cfg(feature = "tracing")]
+                        tracing::debug!("iso out underflow on ep {ep_addr:#04x}, resetting stream");
+                        // Reset: wait for guest to re-fill buffers before submitting again
+                        stream_started = false;
+                        current_pkt_idx = 0;
+                        drop_packets = 0;
+                        buffered_urbs.clear();
+                    }
                 }
             }
         }

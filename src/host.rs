@@ -341,6 +341,7 @@ impl UsbredirHost {
                     max_packet_size: ep.max_packet_size() as u16,
                     max_streams: 0,
                     stream: None,
+                    iso_out_tx: None,
                 };
             }
         }
@@ -1142,6 +1143,7 @@ impl UsbredirHost {
         if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
+        self.endpoints[idx].iso_out_tx = None;
 
         let iface_num = self.endpoints[idx].interface;
         let max_pkt = self.endpoints[idx].max_packet_size;
@@ -1151,17 +1153,36 @@ impl UsbredirHost {
             .iter()
             .find(|i| i.interface_number() == iface_num)
         {
-            let handle = stream::spawn_iso_stream(
-                iface.clone(),
-                ep_addr,
-                pkts_per_urb,
-                no_urbs,
-                max_pkt,
-                self.stream_queue_depth,
-                usb_tx.clone(),
-                self.disconnect_notify.clone(),
-            );
-            self.endpoints[idx].stream = Some(handle);
+            if endpoint.is_input() {
+                // ISO IN: spawn reader stream that sends data to guest
+                let handle = stream::spawn_iso_stream(
+                    iface.clone(),
+                    ep_addr,
+                    pkts_per_urb,
+                    no_urbs,
+                    max_pkt,
+                    self.stream_queue_depth,
+                    usb_tx.clone(),
+                    self.disconnect_notify.clone(),
+                );
+                self.endpoints[idx].stream = Some(handle);
+            } else {
+                // ISO OUT: spawn buffered writer stream that receives data from guest
+                let (iso_tx, iso_rx) = mpsc::channel(
+                    pkts_per_urb as usize * no_urbs as usize,
+                );
+                let handle = stream::spawn_iso_out_stream(
+                    iface.clone(),
+                    ep_addr,
+                    pkts_per_urb as usize,
+                    no_urbs as usize,
+                    max_pkt,
+                    iso_rx,
+                    self.disconnect_notify.clone(),
+                );
+                self.endpoints[idx].stream = Some(handle);
+                self.endpoints[idx].iso_out_tx = Some(iso_tx);
+            }
             Status::Success
         } else {
             Status::IoError
@@ -1180,6 +1201,7 @@ impl UsbredirHost {
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
         let idx = ep2i(endpoint.raw());
+        self.endpoints[idx].iso_out_tx = None;
         if let Some(mut handle) = self.endpoints[idx].stream.take() {
             handle.stop().await;
         }
@@ -1204,56 +1226,27 @@ impl UsbredirHost {
         let id = data.id;
         let ep_addr = ep.raw();
         let idx = ep2i(ep_addr);
-        let iface_num = self.endpoints[idx].interface;
-        let max_pkt = self.endpoints[idx].max_packet_size;
-        let iface = match self
-            .interfaces
-            .iter()
-            .find(|i| i.interface_number() == iface_num)
-        {
-            Some(i) => i,
-            None => {
+
+        // ISO OUT: send data to the buffered stream task
+        if ep.is_output() {
+            if let Some(iso_tx) = &self.endpoints[idx].iso_out_tx {
+                let pkt = stream::IsoOutPacket {
+                    id,
+                    data: data.data,
+                };
+                if iso_tx.try_send(pkt).is_err() {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("iso out channel full or closed on ep {ep_addr:#04x}");
+                }
+            } else {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("iso out packet for ep {ep_addr:#04x} without active stream");
                 Self::send(
                     tx,
-                    Packet::iso_packet(id, ep, Status::IoError, 0, Bytes::new()),
+                    Packet::iso_packet(id, ep, Status::Inval, 0, Bytes::new()),
                 )
                 .await?;
-                return Ok(());
             }
-        };
-
-        // ISO OUT: submit data to device
-        if ep.is_output() {
-            let pkt_size = max_pkt as usize;
-            // Use 1 packet per transfer for OUT
-            let num_packets = if pkt_size > 0 {
-                data.data.len().div_ceil(pkt_size).max(1)
-            } else {
-                1
-            };
-            let mut ep_handle = match iface.iso_endpoint::<nusb::transfer::Out>(ep_addr, num_packets) {
-                Ok(e) => e,
-                Err(_) => {
-                    Self::send(
-                        tx,
-                        Packet::iso_packet(id, ep, Status::IoError, 0, Bytes::new()),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            };
-
-            let buf = nusb::transfer::Buffer::from(data.data.to_vec());
-            ep_handle.submit(buf, pkt_size);
-            let completion = ep_handle.next_complete().await;
-            let status = crate::error::transfer_status(&completion.status);
-            let actual = completion.total_actual_length();
-
-            Self::send(
-                tx,
-                Packet::iso_packet(id, ep, status, actual as u16, Bytes::new()),
-            )
-            .await?;
         }
 
         Ok(())
@@ -1408,6 +1401,7 @@ impl UsbredirHost {
 
     async fn cancel_all_streams(&mut self) {
         for ep_state in self.endpoints.iter_mut() {
+            ep_state.iso_out_tx = None;
             if let Some(mut handle) = ep_state.stream.take() {
                 handle.stop().await;
             }
@@ -1417,6 +1411,7 @@ impl UsbredirHost {
     async fn cancel_interface_streams(&mut self, interface: u8) {
         for ep_state in self.endpoints.iter_mut() {
             if ep_state.interface == interface {
+                ep_state.iso_out_tx = None;
                 if let Some(mut handle) = ep_state.stream.take() {
                     handle.stop().await;
                 }

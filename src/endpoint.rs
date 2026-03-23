@@ -1,6 +1,7 @@
+use tokio::sync::mpsc;
 use usbredir_proto::TransferType;
 
-use crate::stream::StreamHandle;
+use crate::stream::{IsoOutPacket, StreamHandle};
 
 /// Convert a USB endpoint address to the 32-slot index used by usbredir.
 /// Matches the C macro: `((addr & 0x80) >> 3) | (addr & 0x0f)`
@@ -16,6 +17,8 @@ pub struct EndpointState {
     pub max_packet_size: u16,
     pub max_streams: u32,
     pub stream: Option<StreamHandle>,
+    /// Sender for ISO OUT buffered stream. Present only when an ISO OUT stream is active.
+    pub iso_out_tx: Option<mpsc::Sender<IsoOutPacket>>,
 }
 
 impl Default for EndpointState {
@@ -27,6 +30,7 @@ impl Default for EndpointState {
             max_packet_size: 0,
             max_streams: 0,
             stream: None,
+            iso_out_tx: None,
         }
     }
 }
