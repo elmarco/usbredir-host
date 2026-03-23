@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
-use nusb::transfer::{Buffer, Bulk, In, Interrupt};
+use nusb::transfer::{Buffer, Bulk, In, Interrupt, TransferError};
 use nusb::Interface;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use usbredir_proto::{Endpoint, Packet, Status};
@@ -28,6 +30,7 @@ pub fn spawn_interrupt_stream(
     ep_addr: u8,
     max_packet_size: u16,
     tx: mpsc::Sender<Packet>,
+    disconnect: Arc<Notify>,
 ) -> StreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -90,6 +93,9 @@ pub fn spawn_interrupt_stream(
                         let buf = Buffer::new(buf_size);
                         ep.submit(buf);
                     } else {
+                        if matches!(completion.status, Err(TransferError::Disconnected)) {
+                            disconnect.notify_one();
+                        }
                         return;
                     }
                 }
@@ -108,6 +114,7 @@ pub fn spawn_bulk_stream(
     stream_id: u32,
     max_packet_size: u16,
     tx: mpsc::Sender<Packet>,
+    disconnect: Arc<Notify>,
 ) -> StreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -173,6 +180,9 @@ pub fn spawn_bulk_stream(
                         let buf = Buffer::new(buf_size);
                         ep.submit(buf);
                     } else {
+                        if matches!(completion.status, Err(TransferError::Disconnected)) {
+                            disconnect.notify_one();
+                        }
                         return;
                     }
                 }
@@ -190,6 +200,7 @@ pub fn spawn_iso_stream(
     no_urbs: u8,
     max_packet_size: u16,
     tx: mpsc::Sender<Packet>,
+    disconnect: Arc<Notify>,
 ) -> StreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -255,6 +266,11 @@ pub fn spawn_iso_stream(
                         if tx.send(pkt).await.is_err() {
                             return;
                         }
+                    }
+
+                    if matches!(completion.status, Err(TransferError::Disconnected)) {
+                        disconnect.notify_one();
+                        return;
                     }
 
                     // Resubmit even on partial errors — iso is best-effort

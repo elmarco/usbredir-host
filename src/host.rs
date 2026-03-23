@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use nusb::transfer::{
 };
 use nusb::{Device, Interface, MaybeFuture};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::codec::Framed;
 use usbredir_proto::codec::UsbredirCodec;
 use usbredir_proto::{
@@ -61,6 +62,7 @@ pub struct UsbredirHost {
     reset: bool,
     disconnected: bool,
     wait_disconnect_ack: bool,
+    disconnect_notify: Arc<Notify>,
 }
 
 impl UsbredirHost {
@@ -82,6 +84,7 @@ impl UsbredirHost {
             reset: false,
             disconnected: false,
             wait_disconnect_ack: false,
+            disconnect_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -155,6 +158,12 @@ impl UsbredirHost {
                         }
                     }
                     tx.flush().await.map_err(HostError::Protocol)?;
+                }
+                _ = self.disconnect_notify.notified(), if !self.disconnected => {
+                    self.disconnect(&mut tx).await?;
+                    if !self.wait_disconnect_ack {
+                        break;
+                    }
                 }
             }
         }
@@ -1002,6 +1011,7 @@ impl UsbredirHost {
                 ep_addr,
                 max_pkt,
                 usb_tx.clone(),
+                self.disconnect_notify.clone(),
             );
             self.endpoints[idx].stream = Some(handle);
             Status::Success
@@ -1073,6 +1083,7 @@ impl UsbredirHost {
                 no_urbs,
                 max_pkt,
                 usb_tx.clone(),
+                self.disconnect_notify.clone(),
             );
             self.endpoints[idx].stream = Some(handle);
             Status::Success
@@ -1209,6 +1220,7 @@ impl UsbredirHost {
                 stream_id,
                 max_pkt,
                 usb_tx.clone(),
+                self.disconnect_notify.clone(),
             );
             self.endpoints[idx].stream = Some(handle);
             Status::Success
