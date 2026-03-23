@@ -282,6 +282,9 @@ pub fn spawn_iso_stream(
                             (Status::Success, Bytes::copy_from_slice(slice))
                         } else if pkt_result.status == 0 {
                             (Status::Success, Bytes::new())
+                        } else if pkt_result.status == -75 {
+                            // -EOVERFLOW: device sent more data than expected (babble)
+                            (Status::Babble, Bytes::new())
                         } else {
                             (Status::IoError, Bytes::new())
                         };
