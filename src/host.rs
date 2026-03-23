@@ -22,7 +22,9 @@ use crate::endpoint::{ep2i, new_endpoint_table, round_up_packet_size, EndpointSt
 use crate::error::{transfer_status, HostError};
 use crate::stream;
 
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_STREAM_QUEUE_DEPTH: usize = 4;
+const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
 // USB standard request constants
 const USB_REQ_CLEAR_FEATURE: u8 = 0x01;
@@ -32,6 +34,9 @@ const USB_RECIP_ENDPOINT: u8 = 2;
 pub struct HostConfig {
     pub version: String,
     pub caps: Caps,
+    pub control_timeout: Duration,
+    pub stream_queue_depth: usize,
+    pub channel_capacity: usize,
 }
 
 impl Default for HostConfig {
@@ -46,6 +51,9 @@ impl Default for HostConfig {
                 .with(Cap::Ids64Bits)
                 .with(Cap::BulkLength32Bits)
                 .with(Cap::BulkReceiving),
+            control_timeout: DEFAULT_CONTROL_TIMEOUT,
+            stream_queue_depth: DEFAULT_STREAM_QUEUE_DEPTH,
+            channel_capacity: DEFAULT_CHANNEL_CAPACITY,
         }
     }
 }
@@ -64,6 +72,9 @@ pub struct UsbredirHost {
     wait_disconnect_ack: bool,
     disconnect_notify: Arc<Notify>,
     do_not_reset: bool,
+    control_timeout: Duration,
+    stream_queue_depth: usize,
+    channel_capacity: usize,
 }
 
 impl UsbredirHost {
@@ -90,6 +101,9 @@ impl UsbredirHost {
             wait_disconnect_ack: false,
             disconnect_notify: Arc::new(Notify::new()),
             do_not_reset,
+            control_timeout: DEFAULT_CONTROL_TIMEOUT,
+            stream_queue_depth: DEFAULT_STREAM_QUEUE_DEPTH,
+            channel_capacity: DEFAULT_CHANNEL_CAPACITY,
         }
     }
 
@@ -106,10 +120,13 @@ impl UsbredirHost {
     }
 
     pub async fn run_on_transport<T: AsyncRead + AsyncWrite + Unpin>(
-        self,
+        mut self,
         transport: T,
         config: HostConfig,
     ) -> Result<(), HostError> {
+        self.control_timeout = config.control_timeout;
+        self.stream_queue_depth = config.stream_queue_depth;
+        self.channel_capacity = config.channel_capacity;
         let parser_config = ParserConfig::new(&config.version).caps(config.caps);
         let codec = UsbredirCodec::<Host>::new(parser_config);
         let mut framed = Framed::new(transport, codec);
@@ -140,7 +157,7 @@ impl UsbredirHost {
         S: Stream<Item = Result<Packet, usbredir_proto::Error>> + Unpin,
         K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
     {
-        let (usb_tx, mut usb_rx) = mpsc::channel::<Packet>(64);
+        let (usb_tx, mut usb_rx) = mpsc::channel::<Packet>(self.channel_capacity);
 
         loop {
             tokio::select! {
@@ -729,7 +746,7 @@ impl UsbredirHost {
                             index,
                             length,
                         },
-                        CONTROL_TIMEOUT,
+                        self.control_timeout,
                     )
                     .await
             } else {
@@ -770,7 +787,7 @@ impl UsbredirHost {
                             index,
                             data: &data.data,
                         },
-                        CONTROL_TIMEOUT,
+                        self.control_timeout,
                     )
                     .await
             } else {
@@ -1043,6 +1060,7 @@ impl UsbredirHost {
                 iface.clone(),
                 ep_addr,
                 max_pkt,
+                self.stream_queue_depth,
                 usb_tx.clone(),
                 self.disconnect_notify.clone(),
             );
@@ -1115,6 +1133,7 @@ impl UsbredirHost {
                 pkts_per_urb,
                 no_urbs,
                 max_pkt,
+                self.stream_queue_depth,
                 usb_tx.clone(),
                 self.disconnect_notify.clone(),
             );
@@ -1252,6 +1271,7 @@ impl UsbredirHost {
                 no_transfers,
                 stream_id,
                 max_pkt,
+                self.stream_queue_depth,
                 usb_tx.clone(),
                 self.disconnect_notify.clone(),
             );

@@ -31,12 +31,11 @@ impl Drop for StreamHandle {
     }
 }
 
-const STREAM_QUEUE_DEPTH: usize = 4;
-
 pub fn spawn_interrupt_stream(
     interface: Interface,
     ep_addr: u8,
     max_packet_size: u16,
+    queue_depth: usize,
     tx: mpsc::Sender<Packet>,
     disconnect: Arc<Notify>,
 ) -> StreamHandle {
@@ -63,7 +62,7 @@ pub fn spawn_interrupt_stream(
         };
 
         let buf_size = round_up_packet_size(max_packet_size as usize, max_packet_size as usize);
-        for _ in 0..STREAM_QUEUE_DEPTH {
+        for _ in 0..queue_depth {
             ep.submit(Buffer::new(buf_size));
         }
 
@@ -109,7 +108,7 @@ pub fn spawn_interrupt_stream(
                             ep.next_complete().await;
                         }
                         if ep.clear_halt().await.is_ok() {
-                            for _ in 0..STREAM_QUEUE_DEPTH {
+                            for _ in 0..queue_depth {
                                 ep.submit(Buffer::new(buf_size));
                             }
                         } else {
@@ -136,6 +135,7 @@ pub fn spawn_bulk_stream(
     no_transfers: u8,
     stream_id: u32,
     max_packet_size: u16,
+    queue_depth: usize,
     tx: mpsc::Sender<Packet>,
     disconnect: Arc<Notify>,
 ) -> StreamHandle {
@@ -163,7 +163,7 @@ pub fn spawn_bulk_stream(
         };
 
         let buf_size = round_up_packet_size(bytes_per_transfer as usize, max_packet_size as usize);
-        let depth = (no_transfers as usize).max(STREAM_QUEUE_DEPTH);
+        let depth = (no_transfers as usize).max(queue_depth);
         for _ in 0..depth {
             ep.submit(Buffer::new(buf_size));
         }
@@ -237,6 +237,7 @@ pub fn spawn_iso_stream(
     pkts_per_urb: u8,
     no_urbs: u8,
     max_packet_size: u16,
+    queue_depth: usize,
     tx: mpsc::Sender<Packet>,
     disconnect: Arc<Notify>,
 ) -> StreamHandle {
@@ -266,7 +267,7 @@ pub fn spawn_iso_stream(
 
         let pkt_size = max_packet_size as usize;
         let buf_size = num_packets * pkt_size;
-        let depth = (no_urbs as usize).max(STREAM_QUEUE_DEPTH);
+        let depth = (no_urbs as usize).max(queue_depth);
         for _ in 0..depth {
             ep.submit(Buffer::new(buf_size), pkt_size);
         }
