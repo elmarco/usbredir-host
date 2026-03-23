@@ -447,6 +447,17 @@ impl UsbredirHost {
         match self.device.reset().wait() {
             Ok(()) => {
                 self.reset = true;
+
+                // USBDEVFS_RESET causes the kernel to unbind usbfs from all interfaces
+                // (because usbfs_driver has no pre_reset/post_reset methods) and then
+                // rebind kernel drivers. We must re-claim interfaces immediately so that
+                // subsequent control transfers targeting interfaces don't get EBUSY from
+                // the kernel's auto-claim failing against the rebound kernel drivers.
+                self.interfaces.clear();
+                if let Err(_e) = self.claim_interfaces().await {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("failed to re-claim interfaces after reset: {_e}");
+                }
             }
             Err(_e) => {
                 #[cfg(feature = "tracing")]
