@@ -498,6 +498,16 @@ impl UsbredirHost {
 
         // Cancel all streams and release interfaces before changing configuration
         self.cancel_all_streams().await;
+
+        // Detach kernel drivers from all interfaces before releasing our claims.
+        // This prevents the race where kernel drivers rebind between
+        // interface release and set_configuration, causing EBUSY.
+        if let Ok(config) = self.device.active_configuration() {
+            for iface in config.interfaces() {
+                let _ = self.device.detach_kernel_driver(iface.interface_number());
+            }
+        }
+
         self.interfaces.clear();
 
         let status = match self.device.set_configuration(configuration).wait() {
