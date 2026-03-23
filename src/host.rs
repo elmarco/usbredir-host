@@ -63,6 +63,7 @@ pub struct UsbredirHost {
     disconnected: bool,
     wait_disconnect_ack: bool,
     disconnect_notify: Arc<Notify>,
+    do_not_reset: bool,
 }
 
 impl UsbredirHost {
@@ -71,6 +72,9 @@ impl UsbredirHost {
             .active_configuration()
             .map(|c| c.configuration_value())
             .unwrap_or(1);
+
+        let desc = device.device_descriptor();
+        let do_not_reset = Self::is_reset_blacklisted(desc.vendor_id(), desc.product_id());
 
         Self {
             device,
@@ -85,7 +89,20 @@ impl UsbredirHost {
             disconnected: false,
             wait_disconnect_ack: false,
             disconnect_notify: Arc::new(Notify::new()),
+            do_not_reset,
         }
+    }
+
+    /// Devices that must not be reset (matches C usbredirhost_reset_blacklist).
+    const RESET_BLACKLIST: &[(u16, u16)] = &[
+        (0x1210, 0x001c),
+        (0x2798, 0x0001),
+    ];
+
+    fn is_reset_blacklisted(vendor_id: u16, product_id: u16) -> bool {
+        Self::RESET_BLACKLIST
+            .iter()
+            .any(|&(vid, pid)| vid == vendor_id && pid == product_id)
     }
 
     pub async fn run_on_transport<T: AsyncRead + AsyncWrite + Unpin>(
@@ -446,7 +463,7 @@ impl UsbredirHost {
 
     async fn handle_reset(&mut self) {
         // Reset is fire-and-forget in the usbredir protocol — no response is sent.
-        if self.disconnected || self.reset {
+        if self.disconnected || self.reset || self.do_not_reset {
             return;
         }
 
