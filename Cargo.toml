@@ -23,6 +23,8 @@ tracing = ["dep:tracing", "usbredir-proto/tracing"]
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 zbus = { version = "5" }
+ratatui = { version = "0.29" }
+crossterm = { version = "0.28" }
 
 [[example]]
 name = "usbredirserver"
