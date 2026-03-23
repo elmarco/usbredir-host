@@ -159,24 +159,26 @@ impl UsbredirHost {
     {
         let (usb_tx, mut usb_rx) = mpsc::channel::<Packet>(self.channel_capacity);
 
-        loop {
+        let result = loop {
             tokio::select! {
                 item = rx.next() => {
                     match item {
                         Some(Ok(packet)) => {
-                            self.handle_guest_packet(packet, &usb_tx, &mut tx).await?;
+                            if let Err(e) = self.handle_guest_packet(packet, &usb_tx, &mut tx).await {
+                                break Err(e);
+                            }
                             if self.disconnected && !self.wait_disconnect_ack {
-                                break;
+                                break Ok(());
                             }
                         }
                         Some(Err(e)) => {
                             #[cfg(feature = "tracing")]
                             tracing::warn!("protocol error: {e}");
-                            return Err(HostError::Protocol(e));
+                            break Err(HostError::Protocol(e));
                         }
                         None => {
                             // Guest disconnected
-                            break;
+                            break Ok(());
                         }
                     }
                 }
@@ -184,26 +186,36 @@ impl UsbredirHost {
                     if self.disconnected {
                         continue;
                     }
-                    tx.feed(packet).await.map_err(HostError::Protocol)?;
+                    if let Err(e) = tx.feed(packet).await {
+                        break Err(HostError::Protocol(e));
+                    }
                     // Drain any additional queued packets before flushing
                     while let Ok(packet) = usb_rx.try_recv() {
                         if !self.disconnected {
-                            tx.feed(packet).await.map_err(HostError::Protocol)?;
+                            if tx.feed(packet).await.is_err() {
+                                break;
+                            }
                         }
                     }
-                    tx.flush().await.map_err(HostError::Protocol)?;
+                    if let Err(e) = tx.flush().await {
+                        break Err(HostError::Protocol(e));
+                    }
                 }
                 _ = self.disconnect_notify.notified(), if !self.disconnected => {
-                    self.disconnect(&mut tx).await?;
+                    if let Err(e) = self.disconnect(&mut tx).await {
+                        break Err(e);
+                    }
                     if !self.wait_disconnect_ack {
-                        break;
+                        break Ok(());
                     }
                 }
             }
-        }
+        };
 
+        // Always clean up: cancel streams and release interfaces
         self.cancel_all_streams().await;
-        Ok(())
+        self.interfaces.clear();
+        result
     }
 
     async fn send<K>(
