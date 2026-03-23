@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use nusb::transfer::{Buffer, Bulk, In, Interrupt};
 use nusb::Interface;
 use tokio::sync::mpsc;
@@ -231,34 +231,30 @@ pub fn spawn_iso_stream(
                     return;
                 }
                 completion = ep.next_complete() => {
-                    let status = transfer_status(&completion.status);
+                    // Send one usbredir iso_packet per USB iso sub-packet.
+                    // The C reference does the same: each iso packet within
+                    // a URB becomes a separate usbredir message.
+                    for pkt_result in &completion.packets {
+                        let (status, data) = if pkt_result.status == 0 && pkt_result.actual_length > 0 {
+                            let slice = &completion.buffer[pkt_result.offset..pkt_result.offset + pkt_result.actual_length];
+                            (Status::Success, Bytes::copy_from_slice(slice))
+                        } else if pkt_result.status == 0 {
+                            (Status::Success, Bytes::new())
+                        } else {
+                            (Status::IoError, Bytes::new())
+                        };
 
-                    // Concatenate data from all successful packets
-                    let total_len = completion.total_actual_length();
-                    let data = if total_len > 0 {
-                        let mut buf = BytesMut::with_capacity(total_len);
-                        for pkt in completion.successful_packets() {
-                            if pkt.actual_length > 0 {
-                                buf.extend_from_slice(
-                                    &completion.buffer[pkt.offset..pkt.offset + pkt.actual_length],
-                                );
-                            }
+                        let pkt = Packet::iso_packet(
+                            0,
+                            endpoint,
+                            status,
+                            data.len() as u16,
+                            data,
+                        );
+
+                        if tx.send(pkt).await.is_err() {
+                            return;
                         }
-                        buf.freeze()
-                    } else {
-                        Bytes::new()
-                    };
-
-                    let pkt = Packet::iso_packet(
-                        0,
-                        endpoint,
-                        status,
-                        data.len() as u16,
-                        data,
-                    );
-
-                    if tx.send(pkt).await.is_err() {
-                        return;
                     }
 
                     // Resubmit even on partial errors — iso is best-effort
