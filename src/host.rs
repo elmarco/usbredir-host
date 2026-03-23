@@ -363,20 +363,16 @@ impl UsbredirHost {
                     .await?;
                 }
             }
-            RequestKind::StartIsoStream { endpoint, .. } => {
-                // ISO not supported by nusb
-                Self::send(
-                    tx,
-                    Packet::iso_stream_status(id, Status::IoError, endpoint),
-                )
-                .await?;
+            RequestKind::StartIsoStream {
+                endpoint,
+                pkts_per_urb,
+                no_urbs,
+            } => {
+                self.handle_start_iso_stream(id, endpoint, pkts_per_urb, no_urbs, usb_tx, tx)
+                    .await?;
             }
             RequestKind::StopIsoStream { endpoint } => {
-                Self::send(
-                    tx,
-                    Packet::iso_stream_status(id, Status::Success, endpoint),
-                )
-                .await?;
+                self.handle_stop_iso_stream(id, endpoint, tx).await?;
             }
             RequestKind::StartInterruptReceiving { endpoint } => {
                 self.handle_start_interrupt_receiving(id, endpoint, usb_tx, tx)
@@ -595,6 +591,9 @@ impl UsbredirHost {
             }
             DataKind::Interrupt { .. } => {
                 self.handle_interrupt_packet(data, tx).await?;
+            }
+            DataKind::Iso { .. } => {
+                self.handle_iso_packet(data, tx).await?;
             }
             _ => {
                 #[cfg(feature = "tracing")]
@@ -1025,6 +1024,140 @@ impl UsbredirHost {
             Packet::interrupt_receiving_status(id, Status::Success, endpoint),
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_start_iso_stream<K>(
+        &mut self,
+        id: u64,
+        endpoint: Endpoint,
+        pkts_per_urb: u8,
+        no_urbs: u8,
+        usb_tx: &mpsc::Sender<Packet>,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let ep_addr = endpoint.raw();
+        let idx = ep2i(ep_addr);
+
+        // Stop any existing stream
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        let iface_num = self.endpoints[idx].interface;
+        let max_pkt = self.endpoints[idx].max_packet_size;
+
+        let status = if let Some(iface) = self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            let handle = stream::spawn_iso_stream(
+                iface.clone(),
+                ep_addr,
+                pkts_per_urb,
+                no_urbs,
+                max_pkt,
+                usb_tx.clone(),
+            );
+            self.endpoints[idx].stream = Some(handle);
+            Status::Success
+        } else {
+            Status::IoError
+        };
+
+        Self::send(tx, Packet::iso_stream_status(id, status, endpoint)).await
+    }
+
+    async fn handle_stop_iso_stream<K>(
+        &mut self,
+        id: u64,
+        endpoint: Endpoint,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let idx = ep2i(endpoint.raw());
+        if let Some(handle) = self.endpoints[idx].stream.take() {
+            handle.stop().await;
+        }
+
+        Self::send(tx, Packet::iso_stream_status(id, Status::Success, endpoint)).await
+    }
+
+    async fn handle_iso_packet<K>(
+        &mut self,
+        data: DataPacket,
+        tx: &mut K,
+    ) -> Result<(), HostError>
+    where
+        K: Sink<Packet, Error = usbredir_proto::Error> + Unpin,
+    {
+        let DataKind::Iso { length: _ } = data.kind else {
+            return Ok(());
+        };
+
+        let ep = data.endpoint;
+        let id = data.id;
+        let ep_addr = ep.raw();
+        let idx = ep2i(ep_addr);
+        let iface_num = self.endpoints[idx].interface;
+        let max_pkt = self.endpoints[idx].max_packet_size;
+        let iface = match self
+            .interfaces
+            .iter()
+            .find(|i| i.interface_number() == iface_num)
+        {
+            Some(i) => i,
+            None => {
+                Self::send(
+                    tx,
+                    Packet::iso_packet(id, ep, Status::IoError, 0, Bytes::new()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        // ISO OUT: submit data to device
+        if ep.is_output() {
+            let pkt_size = max_pkt as usize;
+            // Use 1 packet per transfer for OUT
+            let num_packets = if pkt_size > 0 {
+                data.data.len().div_ceil(pkt_size).max(1)
+            } else {
+                1
+            };
+            let mut ep_handle = match iface.iso_endpoint::<nusb::transfer::Out>(ep_addr, num_packets) {
+                Ok(e) => e,
+                Err(_) => {
+                    Self::send(
+                        tx,
+                        Packet::iso_packet(id, ep, Status::IoError, 0, Bytes::new()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let buf = nusb::transfer::Buffer::from(data.data.to_vec());
+            ep_handle.submit(buf, pkt_size);
+            let completion = ep_handle.next_complete().await;
+            let status = crate::error::transfer_status(&completion.status);
+            let actual = completion.total_actual_length();
+
+            Self::send(
+                tx,
+                Packet::iso_packet(id, ep, status, actual as u16, Bytes::new()),
+            )
+            .await?;
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

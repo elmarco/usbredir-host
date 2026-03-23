@@ -8,7 +8,7 @@ license = "LGPL-2.1-or-later"
 
 [dependencies]
 usbredir-proto = { path = "../usbredir-proto", features = ["tokio"] }
-nusb = "0.2"
+nusb = { path = "../nusb" }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
