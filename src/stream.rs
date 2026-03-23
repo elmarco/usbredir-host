@@ -37,6 +37,7 @@ pub fn spawn_interrupt_stream(
 
     let join = tokio::spawn(async move {
         let endpoint = Endpoint::new(ep_addr);
+        let mut next_id: u64 = 0;
         let mut ep = match interface.endpoint::<Interrupt, In>(ep_addr) {
             Ok(ep) => ep,
             Err(_) => {
@@ -77,12 +78,13 @@ pub fn spawn_interrupt_stream(
                     };
 
                     let pkt = Packet::interrupt_packet(
-                        0,
+                        next_id,
                         endpoint,
                         status,
                         len as u16,
                         data,
                     );
+                    next_id = next_id.wrapping_add(1);
 
                     if tx.send(pkt).await.is_err() {
                         return;
@@ -121,6 +123,7 @@ pub fn spawn_bulk_stream(
 
     let join = tokio::spawn(async move {
         let endpoint = Endpoint::new(ep_addr);
+        let mut next_id: u64 = 0;
         let mut ep = match interface.endpoint::<Bulk, In>(ep_addr) {
             Ok(ep) => ep,
             Err(_) => {
@@ -163,13 +166,14 @@ pub fn spawn_bulk_stream(
                     };
 
                     let pkt = Packet::buffered_bulk_packet(
-                        0,
+                        next_id,
                         stream_id,
                         len as u32,
                         endpoint,
                         status,
                         data,
                     );
+                    next_id = next_id.wrapping_add(1);
 
                     if tx.send(pkt).await.is_err() {
                         return;
@@ -207,6 +211,7 @@ pub fn spawn_iso_stream(
 
     let join = tokio::spawn(async move {
         let endpoint = Endpoint::new(ep_addr);
+        let mut next_id: u64 = 0;
         let num_packets = pkts_per_urb as usize;
 
         let mut ep = match interface.iso_endpoint::<In>(ep_addr, num_packets) {
@@ -256,12 +261,13 @@ pub fn spawn_iso_stream(
                         };
 
                         let pkt = Packet::iso_packet(
-                            0,
+                            next_id,
                             endpoint,
                             status,
                             data.len() as u16,
                             data,
                         );
+                        next_id = next_id.wrapping_add(1);
 
                         if tx.send(pkt).await.is_err() {
                             return;
