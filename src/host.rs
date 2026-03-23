@@ -642,6 +642,8 @@ impl UsbredirHost {
             return Ok(());
         };
 
+        self.reset = false;
+
         let ep = data.endpoint;
         let id = data.id;
 
@@ -836,6 +838,8 @@ impl UsbredirHost {
             return Ok(());
         };
 
+        self.reset = false;
+
         let ep = data.endpoint;
         let id = data.id;
         let ep_addr = ep.raw();
@@ -929,6 +933,8 @@ impl UsbredirHost {
         let DataKind::Interrupt { length: _ } = data.kind else {
             return Ok(());
         };
+
+        self.reset = false;
 
         let ep = data.endpoint;
         let id = data.id;
