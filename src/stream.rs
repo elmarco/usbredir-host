@@ -94,6 +94,19 @@ pub fn spawn_interrupt_stream(
                         // Resubmit
                         let buf = Buffer::new(buf_size);
                         ep.submit(buf);
+                    } else if matches!(completion.status, Err(TransferError::Stall)) {
+                        // Stall recovery: cancel pending, clear halt, resubmit
+                        ep.cancel_all();
+                        while ep.pending() > 0 {
+                            ep.next_complete().await;
+                        }
+                        if ep.clear_halt().await.is_ok() {
+                            for _ in 0..STREAM_QUEUE_DEPTH {
+                                ep.submit(Buffer::new(buf_size));
+                            }
+                        } else {
+                            return;
+                        }
                     } else {
                         if matches!(completion.status, Err(TransferError::Disconnected)) {
                             disconnect.notify_one();
@@ -183,6 +196,19 @@ pub fn spawn_bulk_stream(
                         // Resubmit
                         let buf = Buffer::new(buf_size);
                         ep.submit(buf);
+                    } else if matches!(completion.status, Err(TransferError::Stall)) {
+                        // Stall recovery: cancel pending, clear halt, resubmit
+                        ep.cancel_all();
+                        while ep.pending() > 0 {
+                            ep.next_complete().await;
+                        }
+                        if ep.clear_halt().await.is_ok() {
+                            for _ in 0..depth {
+                                ep.submit(Buffer::new(buf_size));
+                            }
+                        } else {
+                            return;
+                        }
                     } else {
                         if matches!(completion.status, Err(TransferError::Disconnected)) {
                             disconnect.notify_one();
