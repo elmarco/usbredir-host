@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -7,6 +8,32 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use usbredir_proto::{Endpoint, Packet, Status};
+
+/// Shared counter tracking bytes buffered in the output transport.
+/// Updated by the main loop, read by ISO IN stream tasks to make drop decisions.
+#[derive(Clone, Default)]
+pub struct OutputBufferSize(Arc<AtomicU64>);
+
+impl OutputBufferSize {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Add bytes that have been fed to the Sink but not yet flushed.
+    pub fn add(&self, bytes: u64) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Reset to zero after a successful flush.
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// Read the current buffered byte count.
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 use crate::endpoint::round_up_packet_size;
 use crate::error::transfer_status;
@@ -240,6 +267,7 @@ pub fn spawn_iso_stream(
     queue_depth: usize,
     tx: mpsc::Sender<Packet>,
     disconnect: Arc<Notify>,
+    output_buffer_size: OutputBufferSize,
 ) -> StreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -272,6 +300,12 @@ pub fn spawn_iso_stream(
             ep.submit(Buffer::new(buf_size), pkt_size);
         }
 
+        // Hysteresis thresholds for backpressure (matches C usbredirhost_set_iso_threshold)
+        let reference = pkts_per_urb as u64 * no_urbs as u64 * max_packet_size as u64;
+        let higher_threshold = reference * 3;
+        let lower_threshold = reference / 2;
+        let mut dropping = false;
+
         loop {
             tokio::select! {
                 _ = token.cancelled() => {
@@ -302,6 +336,36 @@ pub fn spawn_iso_stream(
                             (Status::IoError, Bytes::new())
                         };
 
+                        // Hysteresis-based backpressure: drop ISO IN packets
+                        // when the output transport is congested.
+                        let buffered = output_buffer_size.load();
+                        if buffered >= higher_threshold {
+                            if !dropping {
+                                #[cfg(feature = "tracing")]
+                                tracing::debug!(
+                                    ep = ep_addr,
+                                    buffered,
+                                    threshold = higher_threshold,
+                                    "START dropping iso IN packets"
+                                );
+                                dropping = true;
+                            }
+                        } else if buffered < lower_threshold && dropping {
+                            #[cfg(feature = "tracing")]
+                            tracing::debug!(
+                                ep = ep_addr,
+                                buffered,
+                                threshold = lower_threshold,
+                                "STOP dropping iso IN packets"
+                            );
+                            dropping = false;
+                        }
+
+                        if dropping {
+                            next_id = next_id.wrapping_add(1);
+                            continue;
+                        }
+
                         let pkt = Packet::iso_packet(
                             next_id,
                             endpoint,
@@ -311,8 +375,15 @@ pub fn spawn_iso_stream(
                         );
                         next_id = next_id.wrapping_add(1);
 
-                        if tx.send(pkt).await.is_err() {
-                            return;
+                        // Non-blocking send: drop packet if channel is full
+                        // rather than blocking and accumulating latency.
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                #[cfg(feature = "tracing")]
+                                tracing::trace!(ep = ep_addr, "iso IN channel full, dropping packet");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                         }
                     }
 

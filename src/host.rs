@@ -75,6 +75,7 @@ pub struct UsbredirHost {
     control_timeout: Duration,
     stream_queue_depth: usize,
     channel_capacity: usize,
+    output_buffer_size: stream::OutputBufferSize,
 }
 
 impl UsbredirHost {
@@ -104,6 +105,7 @@ impl UsbredirHost {
             control_timeout: DEFAULT_CONTROL_TIMEOUT,
             stream_queue_depth: DEFAULT_STREAM_QUEUE_DEPTH,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
+            output_buffer_size: stream::OutputBufferSize::new(),
         }
     }
 
@@ -186,12 +188,18 @@ impl UsbredirHost {
                     if self.disconnected {
                         continue;
                     }
+                    self.output_buffer_size.add(
+                        packet.data().map_or(0, |d| d.len()) as u64,
+                    );
                     if let Err(e) = tx.feed(packet).await {
                         break Err(HostError::Protocol(e));
                     }
                     // Drain any additional queued packets before flushing
                     while let Ok(packet) = usb_rx.try_recv() {
                         if !self.disconnected {
+                            self.output_buffer_size.add(
+                                packet.data().map_or(0, |d| d.len()) as u64,
+                            );
                             if tx.feed(packet).await.is_err() {
                                 break;
                             }
@@ -200,6 +208,7 @@ impl UsbredirHost {
                     if let Err(e) = tx.flush().await {
                         break Err(HostError::Protocol(e));
                     }
+                    self.output_buffer_size.reset();
                 }
                 _ = self.disconnect_notify.notified(), if !self.disconnected => {
                     if let Err(e) = self.disconnect(&mut tx).await {
@@ -1164,6 +1173,7 @@ impl UsbredirHost {
                     self.stream_queue_depth,
                     usb_tx.clone(),
                     self.disconnect_notify.clone(),
+                    self.output_buffer_size.clone(),
                 );
                 self.endpoints[idx].stream = Some(handle);
             } else {

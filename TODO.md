@@ -17,13 +17,10 @@ This is extremely expensive and likely breaks real-time streaming.
 **Fix**: maintain a persistent `IsoEndpoint<Out>` per active ISO OUT
 endpoint, with rotating buffers and lazy start.
 
-### ISO threshold / flow control (was FIXME #4)
+### ~~ISO threshold / flow control~~ (was FIXME #4) — DONE
 
-The C code computes low/high watermarks and drops ISO packets when
-pending output exceeds the high watermark. The Rust code uses a
-bounded channel (configurable via `HostConfig::channel_capacity`)
-which provides backpressure but doesn't drop packets. Full ISO flow
-control should be implemented alongside the persistent ISO OUT stream.
+Implemented via `OutputBufferSize` shared atomic counter + hysteresis
+thresholds in `spawn_iso_stream`. Uses `try_send` as hard cap.
 
 ---
 
