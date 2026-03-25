@@ -36,6 +36,10 @@ async fn main() {
 
     let args: Vec<String> = env::args().collect();
 
+    // Check for -k flag (keep listening after client disconnects)
+    let keep_listening = args.iter().any(|a| a == "-k");
+    let args: Vec<&String> = args.iter().filter(|a| a.as_str() != "-k").collect();
+
     let (dev_arg, port) = match args.len() {
         // No args or just port: interactive picker
         1 => (DeviceArg::Pick, 4000u16),
@@ -43,7 +47,8 @@ async fn main() {
             if let Ok(p) = args[1].parse::<u16>() {
                 (DeviceArg::Pick, p)
             } else {
-                eprintln!("Usage: {} [device] [port]", args[0]);
+                eprintln!("Usage: {} [-k] [device] [port]", args[0]);
+                eprintln!("  -k:     keep listening after client disconnects");
                 eprintln!("  device: vendor_id:product_id (hex), bus.dev (decimal), or omit for picker");
                 eprintln!("  port:   TCP port (default: 4000)");
                 eprintln!("Examples:");
@@ -51,11 +56,12 @@ async fn main() {
                 eprintln!("  {} 4000               # interactive picker, port 4000", args[0]);
                 eprintln!("  {} 1234:5678 4000      # by vendor:product ID", args[0]);
                 eprintln!("  {} 1.42 4000           # by bus.device (via D-Bus helper)", args[0]);
+                eprintln!("  {} -k 1234:5678 4000   # keep listening", args[0]);
                 process::exit(1);
             }
         }
         _ => {
-            let dev = parse_device_arg(&args[1]).unwrap_or_else(|| {
+            let dev = parse_device_arg(args[1]).unwrap_or_else(|| {
                 eprintln!("Invalid device format: {}", args[1]);
                 eprintln!("Use vendor_id:product_id (hex) or bus.dev (decimal)");
                 process::exit(1);
@@ -68,12 +74,23 @@ async fn main() {
         }
     };
 
-    let (device, speed) = match dev_arg {
-        DeviceArg::VidPid(vid, pid) => open_by_vid_pid(vid, pid),
-        DeviceArg::BusDev(bus, dev) => open_by_bus_dev(bus, dev).await,
+    // Resolve the device once (for picker or bus.dev via D-Bus)
+    let (bus, addr) = match &dev_arg {
+        DeviceArg::VidPid(vid, pid) => {
+            let info = nusb::list_devices()
+                .wait()
+                .expect("failed to list USB devices")
+                .find(|d| d.vendor_id() == *vid && d.product_id() == *pid)
+                .unwrap_or_else(|| {
+                    eprintln!("Device {:04x}:{:04x} not found", vid, pid);
+                    process::exit(1);
+                });
+            (info.busnum(), info.device_address())
+        }
+        DeviceArg::BusDev(bus, dev) => (*bus, *dev),
         DeviceArg::Pick => {
             let info = pick_device();
-            open_by_bus_dev(info.busnum(), info.device_address()).await
+            (info.busnum(), info.device_address())
         }
     };
 
@@ -84,24 +101,33 @@ async fn main() {
             process::exit(1);
         });
 
-    eprintln!("Listening on port {port}, waiting for connection...");
+    loop {
+        eprintln!("Listening on port {port}, waiting for connection...");
 
-    let (stream, addr) = listener.accept().await.unwrap_or_else(|e| {
-        eprintln!("Failed to accept connection: {e}");
-        process::exit(1);
-    });
+        let (stream, client_addr) = listener.accept().await.unwrap_or_else(|e| {
+            eprintln!("Failed to accept connection: {e}");
+            process::exit(1);
+        });
 
-    eprintln!("Connection from {addr}");
+        eprintln!("Connection from {client_addr}");
 
-    let host = UsbredirHost::new(device, speed);
-    let config = HostConfig::default();
+        let (device, speed) = open_by_bus_dev(bus, addr).await;
+        let host = UsbredirHost::new(device, speed);
+        let config = HostConfig::default();
 
-    if let Err(e) = host.run_on_transport(stream, config).await {
-        eprintln!("Host error: {e}");
-        process::exit(1);
+        if let Err(e) = host.run_on_transport(stream, config).await {
+            eprintln!("Host error: {e}");
+            if !keep_listening {
+                process::exit(1);
+            }
+        }
+
+        eprintln!("Session ended.");
+
+        if !keep_listening {
+            break;
+        }
     }
-
-    eprintln!("Session ended.");
 }
 
 // ── TUI device picker ──────────────────────────────────────────────────
@@ -358,34 +384,6 @@ fn draw_picker(
 }
 
 // ── Direct open helpers ────────────────────────────────────────────────
-
-fn open_by_vid_pid(vid: u16, pid: u16) -> (nusb::Device, Option<nusb::Speed>) {
-    let device_info = nusb::list_devices()
-        .wait()
-        .expect("failed to list USB devices")
-        .find(|d| d.vendor_id() == vid && d.product_id() == pid)
-        .unwrap_or_else(|| {
-            eprintln!("Device {:04x}:{:04x} not found", vid, pid);
-            process::exit(1);
-        });
-
-    eprintln!(
-        "Found device: {:04x}:{:04x} {}",
-        device_info.vendor_id(),
-        device_info.product_id(),
-        device_info
-            .product_string()
-            .unwrap_or("(unknown product)")
-    );
-
-    let speed = device_info.speed();
-    let device = device_info.open().wait().unwrap_or_else(|e| {
-        eprintln!("Failed to open device: {e}");
-        process::exit(1);
-    });
-
-    (device, speed)
-}
 
 async fn open_by_bus_dev(bus: u8, dev: u8) -> (nusb::Device, Option<nusb::Speed>) {
     let speed = nusb::list_devices()
