@@ -10,7 +10,7 @@ use ratatui::widgets::*;
 use ratatui::{TerminalOptions, Viewport};
 use tokio::net::TcpListener;
 
-use usbredir_host::{HostConfig, UsbredirHost};
+use usbredir_host::{HostConfig, HostStats, UsbredirHost};
 
 #[zbus::proxy(
     interface = "org.freedesktop.usbredir1",
@@ -113,20 +113,50 @@ async fn main() {
 
         let (device, speed) = open_by_bus_dev(bus, addr).await;
         let host = UsbredirHost::new(device, speed);
+        let stats = host.stats();
         let config = HostConfig::default();
+
+        let stats_task = tokio::spawn(print_stats_loop(stats));
 
         if let Err(e) = host.run_on_transport(stream, config).await {
             eprintln!("Host error: {e}");
             if !keep_listening {
+                stats_task.abort();
                 process::exit(1);
             }
         }
+
+        stats_task.abort();
 
         eprintln!("Session ended.");
 
         if !keep_listening {
             break;
         }
+    }
+}
+
+// ── Stats printer ─────────────────────────────────────────────────────
+
+async fn print_stats_loop(stats: HostStats) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.tick().await; // skip first immediate tick
+    loop {
+        interval.tick().await;
+        let s = stats.take();
+        if s.pkts_in == 0 && s.pkts_out == 0 {
+            continue;
+        }
+        let kb_in = s.bytes_in as f64 / 1024.0;
+        let kb_out = s.bytes_out as f64 / 1024.0;
+        eprint!(
+            "\r\x1b[K  in: {:.1} KB/s {:5} pkt/s | out: {:.1} KB/s {:5} pkt/s",
+            kb_in, s.pkts_in, kb_out, s.pkts_out,
+        );
+        if s.iso_drops > 0 {
+            eprint!(" | drops: {}", s.iso_drops);
+        }
+        eprintln!();
     }
 }
 

@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,6 +77,7 @@ pub struct UsbredirHost {
     stream_queue_depth: usize,
     channel_capacity: usize,
     output_buffer_size: stream::OutputBufferSize,
+    stats: stream::HostStats,
 }
 
 impl UsbredirHost {
@@ -106,7 +108,13 @@ impl UsbredirHost {
             stream_queue_depth: DEFAULT_STREAM_QUEUE_DEPTH,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             output_buffer_size: stream::OutputBufferSize::new(),
+            stats: stream::HostStats::new(),
         }
+    }
+
+    /// Returns a cloneable handle to the host's stats counters.
+    pub fn stats(&self) -> stream::HostStats {
+        self.stats.clone()
     }
 
     /// Devices that must not be reset (matches C usbredirhost_reset_blacklist).
@@ -166,6 +174,11 @@ impl UsbredirHost {
                 item = rx.next() => {
                     match item {
                         Some(Ok(packet)) => {
+                            self.stats.pkts_in.fetch_add(1, Ordering::Relaxed);
+                            self.stats.bytes_in.fetch_add(
+                                packet.data().map_or(0, |d| d.len()) as u64,
+                                Ordering::Relaxed,
+                            );
                             if let Err(e) = self.handle_guest_packet(packet, &usb_tx, &mut tx).await {
                                 break Err(e);
                             }
@@ -188,18 +201,20 @@ impl UsbredirHost {
                     if self.disconnected {
                         continue;
                     }
-                    self.output_buffer_size.add(
-                        packet.data().map_or(0, |d| d.len()) as u64,
-                    );
+                    let data_len = packet.data().map_or(0, |d| d.len()) as u64;
+                    self.output_buffer_size.add(data_len);
+                    self.stats.pkts_out.fetch_add(1, Ordering::Relaxed);
+                    self.stats.bytes_out.fetch_add(data_len, Ordering::Relaxed);
                     if let Err(e) = tx.feed(packet).await {
                         break Err(HostError::Protocol(e));
                     }
                     // Drain any additional queued packets before flushing
                     while let Ok(packet) = usb_rx.try_recv() {
                         if !self.disconnected {
-                            self.output_buffer_size.add(
-                                packet.data().map_or(0, |d| d.len()) as u64,
-                            );
+                            let data_len = packet.data().map_or(0, |d| d.len()) as u64;
+                            self.output_buffer_size.add(data_len);
+                            self.stats.pkts_out.fetch_add(1, Ordering::Relaxed);
+                            self.stats.bytes_out.fetch_add(data_len, Ordering::Relaxed);
                             if tx.feed(packet).await.is_err() {
                                 break;
                             }
@@ -1174,6 +1189,7 @@ impl UsbredirHost {
                     usb_tx.clone(),
                     self.disconnect_notify.clone(),
                     self.output_buffer_size.clone(),
+                    self.stats.clone(),
                 );
                 self.endpoints[idx].stream = Some(handle);
             } else {

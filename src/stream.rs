@@ -35,6 +35,43 @@ impl OutputBufferSize {
     }
 }
 
+/// Shared statistics counters for monitoring host traffic.
+/// All counters accumulate since last `take()` call.
+#[derive(Clone, Default)]
+pub struct HostStats {
+    pub bytes_in: Arc<AtomicU64>,
+    pub bytes_out: Arc<AtomicU64>,
+    pub pkts_in: Arc<AtomicU64>,
+    pub pkts_out: Arc<AtomicU64>,
+    pub iso_drops: Arc<AtomicU64>,
+}
+
+impl HostStats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically read and reset all counters. Returns the accumulated values.
+    pub fn take(&self) -> HostStatsSnapshot {
+        HostStatsSnapshot {
+            bytes_in: self.bytes_in.swap(0, Ordering::Relaxed),
+            bytes_out: self.bytes_out.swap(0, Ordering::Relaxed),
+            pkts_in: self.pkts_in.swap(0, Ordering::Relaxed),
+            pkts_out: self.pkts_out.swap(0, Ordering::Relaxed),
+            iso_drops: self.iso_drops.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
+/// Snapshot of stats counters from a single `take()` call.
+pub struct HostStatsSnapshot {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub pkts_in: u64,
+    pub pkts_out: u64,
+    pub iso_drops: u64,
+}
+
 use crate::endpoint::round_up_packet_size;
 use crate::error::transfer_status;
 
@@ -268,6 +305,7 @@ pub fn spawn_iso_stream(
     tx: mpsc::Sender<Packet>,
     disconnect: Arc<Notify>,
     output_buffer_size: OutputBufferSize,
+    stats: HostStats,
 ) -> StreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -363,6 +401,7 @@ pub fn spawn_iso_stream(
 
                         if dropping {
                             next_id = next_id.wrapping_add(1);
+                            stats.iso_drops.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
 
@@ -380,6 +419,7 @@ pub fn spawn_iso_stream(
                         match tx.try_send(pkt) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
+                                stats.iso_drops.fetch_add(1, Ordering::Relaxed);
                                 #[cfg(feature = "tracing")]
                                 tracing::trace!(ep = ep_addr, "iso IN channel full, dropping packet");
                             }
